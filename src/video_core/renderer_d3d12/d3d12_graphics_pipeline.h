@@ -35,6 +35,7 @@
 #include "video_core/renderer_d3d12/d3d12_root_signature.h"
 #include "video_core/renderer_d3d12/d3d12_stage_bindings.h"
 #include "video_core/renderer_d3d12/d3d12_texture_cache.h"
+#include "video_core/renderer_d3d12/d3d12_vertex_layout.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 
 namespace VideoCore {
@@ -160,6 +161,8 @@ struct PipelineBindings {
     std::array<u32, PUSH_CONSTANT_WORDS> push_constants{};
     /// Integer sampler states (PipelineLayout::IntegerSamplerIndex), 0 when the layout has none.
     D3D12_GPU_VIRTUAL_ADDRESS integer_samplers{};
+    /// Texture remap table (PipelineLayout::TextureRemapIndex), 0 when the layout has none.
+    D3D12_GPU_VIRTUAL_ADDRESS texture_remap{};
     /// When set (draw trace), Configure appends the views of the sampled textures here.
     std::vector<VideoCommon::ImageViewId>* trace_views{};
     /// With trace_views: each texture's sampler (Sampler::Describe), in the same order.
@@ -369,7 +372,8 @@ public:
 
     /// GPU thread: a dormant pipeline queues the build of its PSO from the kept DXIL. False if it
     /// was not dormant.
-    bool Wake(Common::ThreadWorker& worker);
+    /// `for_draw` is false for the background prewarm, whose PSOs the game has not asked for yet.
+    bool Wake(Common::ThreadWorker& worker, bool for_draw = true);
 
     /// True for the disk cache's pipelines, made at boot; false for those first drawn this session.
     [[nodiscard]] bool FromDisk() const noexcept {
@@ -403,6 +407,13 @@ public:
     };
     [[nodiscard]] static DxilReleaseStats GetDxilReleaseStats() noexcept;
 
+    /// Builds raised for a waiting thread ("pso_boost=") and given its CPUs ("pso_lend=") so far.
+    struct BuilderHelpStats {
+        u64 boosts;
+        u64 lends;
+    };
+    [[nodiscard]] static BuilderHelpStats GetBuilderHelpStats() noexcept;
+
     /// GPU thread: the frame this pipeline was last drawn in.
     void Touch(u64 frame) noexcept {
         last_used_frame = frame;
@@ -428,6 +439,12 @@ public:
 
     [[nodiscard]] const PipelineLayout& Layout() const noexcept {
         return layout;
+    }
+
+    /// Slots the bound streams are repacked into (VertexLayout); null when every attribute is
+    /// fetched where the guest put it.
+    [[nodiscard]] const VertexLayout* VertexInputLayout() const noexcept {
+        return vertex_layout.get();
     }
 
     [[nodiscard]] const TessEmulationPlan& TessPlan() const noexcept {
@@ -552,6 +569,10 @@ public:
     ComPtr<ID3D12PipelineState> CreatePickProbePipeline(std::span<const u8> ps,
                                                        bool float_outputs) const;
 
+    /// Full-capture control: this pipeline with its pixel shader replaced, one float32 target,
+    /// no blending and no depth or stencil writes. Never used for guest draws.
+    ComPtr<ID3D12PipelineState> CreateShaderProbePipeline(std::span<const u8> ps) const;
+
     /// Port of Vulkan's ConfigureImpl: synchronizes and binds the guest's buffers and textures,
     /// writes the descriptor tables and transitions sampled and storage images. The render
     /// targets are updated last (UpdateRenderTargets) but not transitioned. Records no
@@ -581,8 +602,13 @@ private:
     };
     /// Queues job on worker, claimable by WaitBuilt; without a worker, runs it here.
     void QueueBuild(Common::ThreadWorker* worker, Common::UniqueFunction<void> job);
-    /// Runs a claimed build, recording how long it sat in the queue.
+    /// Runs a claimed build, recording how long it sat in the queue. Its thread runs at least at
+    /// the base build priority ("pso_priority=") and goes back to its own priority afterwards.
     void RunClaimed(PendingBuild& build);
+    /// A thread waits for this build: the thread running it may also run on the waiter's logical
+    /// processors ("pso_lend=") and goes up to the boost priority ("pso_boost="). Workers share
+    /// one logical processor and starve while the game uses every core.
+    void BoostBuilder();
 
     const Device& device;
     const TextureCacheRuntime& texture_runtime;
@@ -591,6 +617,8 @@ private:
     const PipelineLayout& layout;
     const u32 lower_noperspective_mask;
     const TessEmulationPlan tess_plan;
+    /// Host placement of the vertex attributes; null when every slot is fetched in place.
+    std::unique_ptr<const VertexLayout> vertex_layout;
     FragmentHelpers fragment_helpers{};
     std::optional<VertexTextureHandle> vertex_texture_handle;
     bool generates_geometry{};
@@ -629,6 +657,10 @@ private:
     std::condition_variable build_condvar;
     std::atomic<State> build_state{State::Building};
     std::shared_ptr<PendingBuild> pending; ///< build_mutex: the build in a queue, if any.
+    /// Thread handle (never closed) of the thread running the build, null when none runs it.
+    std::atomic<void*> builder_thread{};
+    std::atomic_bool builder_boosted{}; ///< BoostBuilder raised the thread of the running build.
+    std::atomic_bool builder_lent{};    ///< BoostBuilder lent CPUs to the thread of the build.
 
     const bool from_disk;
     u64 last_used_frame{}; ///< GPU thread only.
@@ -647,6 +679,10 @@ private:
     /// uses it. GPU thread only.
     struct TextureReplayState;
     std::unique_ptr<TextureReplayState> texture_replay;
+    /// The fragment stage's texture remap table (Shader::TextureRemapArray), allocated by the
+    /// first draw that uses it. GPU thread only.
+    struct TextureRemapState;
+    std::unique_ptr<TextureRemapState> texture_remap;
     /// The object itself. Its DXIL and stage bindings are shared with other pipelines.
     Common::MemoryCharge charge{Common::MemoryAccount::Pipelines, sizeof(GraphicsPipeline)};
 };

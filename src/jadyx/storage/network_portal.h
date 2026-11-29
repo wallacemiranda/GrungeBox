@@ -10,6 +10,7 @@
 #include <utility>
 #include "jadyx/updates/update_package.h"
 #include <string>
+#include <string_view>
 #include <vector>
 #include "jadyx/storage/nsp_upload.h"
 #include "jadyx/storage/system_upload.h"
@@ -37,11 +38,13 @@ std::string PortalAdapterReport();
 
 enum class PortalError { None, NoAddress, AddressLost, PortInUse, PortBlocked, Bind, Random, Listen, Storage };
 
-/// A deletion asked from the browser. The library runs it with its other storage jobs.
+/// A deletion or move asked from the browser. The library runs it with its other storage jobs.
 struct PortalRemoval {
     std::uint64_t serial{};      ///< One per request, so the page follows its own.
     std::uint64_t application{};
     std::string content;         ///< Update/DLC id; empty deletes the whole game.
+    /// Empty deletes. "internal" or "developer" moves the update/DLC there instead.
+    std::string destination;
     std::string phase;           ///< "", "pending", "running", "complete" or "failed".
     std::string error;
     bool operator==(const PortalRemoval&) const = default;
@@ -62,6 +65,13 @@ struct PortalStatus {
     PortalRemoval removal;
 };
 
+/// What a phone's camera opens to reach the portal already paired: the console draws it as a QR
+/// code (ui/qr_code.h) beside the typed code. "<url>/#pair=<code>", plus "&open=<tab>" to show a
+/// tab of the page once paired ("games", "amiibo", "nextendo", "system"). The code rides in the
+/// fragment, which browsers never send, and the page takes it out of the address bar at once.
+/// "" when no code can pair right now: the portal is stopped or its code expired.
+std::string PortalPairingLink(const PortalStatus& status, std::string_view open = {});
+
 /// One installed game as the browser sees it. Never carries a console path.
 struct PortalGame {
     std::uint64_t program_id{};
@@ -75,6 +85,7 @@ struct PortalContent {
     std::string id, kind, name, version;
     std::uint64_t title{}, bytes{};
     bool enabled{}, internal{};
+    bool developer{}; ///< The console's copy is on D: (only with `internal`).
 };
 
 /// Read-only library view supplied by the coordinator. Every callback runs on a portal
@@ -105,10 +116,21 @@ struct PortalAmiibo {
     std::function<std::string()> remove_key;
 };
 
-/// Installs an update/DLC upload; `tag` is the validated "<kind>:<application hex>".
-using ContentValidator = std::function<std::string(const std::filesystem::path&, const std::string& tag, std::stop_token)>;
+/// The Nextendo sign-in, finished from the browser (network/nextendo/service.h): the console has
+/// no browser that can sign in, so the player opens the page there and pastes back the address it
+/// ends on. Callbacks run on a portal worker and must be thread safe. The page's address carries
+/// no secret: the code is only worth something with the verifier, which stays in the console.
+struct PortalNextendo {
+    std::function<std::string()> sign_in_url;                     ///< "" when no sign-in waits
+    std::function<std::string(const std::string& pasted)> finish; ///< error word, "" on success
+};
+
+/// Installs an update/DLC upload; `tag` is the validated "<kind>:<application hex>" and
+/// `developer` asks for its copy on D:.
+using ContentValidator = std::function<std::string(const std::filesystem::path&, const std::string& tag,
+                                                   bool developer, std::stop_token)>;
 using GameValidator = std::function<std::string(const std::filesystem::path&, const std::string& name, std::stop_token)>;
-/// Carries out the pending removal; returns an error word, empty on success.
+/// Carries out the pending removal or move; returns an error word, empty on success.
 using RemovalRunner = std::function<std::string(const PortalRemoval&)>;
 
 /// Library-owned HTTP server. Destruction stops and joins all network workers before launch.
@@ -136,6 +158,8 @@ public:
     void SetLibrary(PortalLibrary library);
     // Configure the amiibo files before Start; without them the amiibo routes answer 503.
     void SetAmiibo(PortalAmiibo amiibo);
+    // Configure the Nextendo sign-in before Start; without it its routes answer 503.
+    void SetNextendo(PortalNextendo nextendo);
     bool BlockForLocalOperation();
     std::string FinalizeGame(const GameValidator& validate);
     /// Only the library coordinator calls this, after its metadata worker has joined.

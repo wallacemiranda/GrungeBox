@@ -60,17 +60,21 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_depth_unorm24.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_block_linear_unswizzle.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_draw_auto.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_vertex_realign.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_render_condition.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_query_sum.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_wave_selftest.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_tessellate.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_bc3_encoder.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_bcn_decoder.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_array_layer_probe.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_scratch_probe.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_scratch_probe.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_scratch_probe_copy.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_fg_luma.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_fg_motion.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_fg_compose.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12_fg_still.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/full_screen_triangle.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.vert

@@ -20,8 +20,11 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "jadyx/input/controller_basics.h"
 #include "jadyx/input/controller_style.h"
+#include "jadyx/input/motion_emu.h"
 #include "jadyx/input/right_stick_settings.h"
+#include "jadyx/input/rumble_settings.h"
 #include "jadyx/ui/ui_actions.h"
 #include "jadyx/ui/text_entry.h"
 
@@ -69,9 +72,12 @@ void SetTextEntryActive(bool active);
 void PushTextEntryKey(TextEntryKey key);
 [[nodiscard]] std::vector<TextEntryKey> TakeTextEntryKeys();
 
-/// Raw relative mouse motion in pixels (x right, y down), from the window's thread. It moves the
-/// right stick only while ControllerOptions::mouse_right_stick is on and a game is playing.
+/// Raw relative mouse motion in pixels (x right, y down), from the window's thread. While a game
+/// plays it turns the emulated gyro when the mouse is its source and the game's gyro is on, or
+/// else moves the right stick when RightStickSettings::mouse is on.
 void AddMouseMotion(int dx, int dy);
+/// A mouse is plugged in (Windows' MouseCapabilities, checked at most once a second). Any thread.
+[[nodiscard]] bool MousePresent();
 
 struct ControllerOptions {
     bool swap_face_buttons{}; // Xbox A/B/X/Y -> Switch B/A/Y/X (physical positions).
@@ -80,12 +86,34 @@ struct ControllerOptions {
     ConsoleControllerStyle style{ConsoleControllerStyle::Auto}; // What the guest sees.
     /// Settings > Controller's; a game can keep its own (GameRightStick).
     RightStickSettings right_stick;
+    /// The emulated gyro's controls, for every game that turns it on.
+    MotionSource motion_source{MotionSource::RightStick};
+    MotionShakeButton motion_shake{MotionShakeButton::StickClick};
+    /// The game's rumble on the pad; a game can keep its own (GameRumble).
+    RumbleSettings rumble;
 };
 ControllerOptions LoadControllerOptions();
 bool SaveControllerOptions(const ControllerOptions& options);
+/// Settings > Controller's style, A/B/X/Y and dead zone.
+[[nodiscard]] inline ControllerBasics ControllerBasicsOf(const ControllerOptions& options) {
+    return {options.style, options.swap_face_buttons, options.deadzone};
+}
+/// A game's own style, A/B/X/Y and dead zone (an unset field follows Settings > Controller).
+GameControllerBasics LoadGameControllerBasics(u64 program_id);
+bool SaveGameControllerBasics(u64 program_id, const GameControllerBasics& game);
 /// A game's own right stick settings (an unset field follows Settings > Controller).
 GameRightStick LoadGameRightStick(u64 program_id);
 bool SaveGameRightStick(u64 program_id, const GameRightStick& game);
+/// A game's own rumble settings (an unset field follows Settings > Controller).
+GameRumble LoadGameRumble(u64 program_id);
+bool SaveGameRumble(u64 program_id, const GameRumble& game);
+/// A game's emulated gyro (motion_emu.h) and when its controller shows on screen.
+struct GameMotion {
+    MotionMode mode{MotionMode::Off};
+    MotionViewMode view{MotionViewMode::Always};
+};
+GameMotion LoadGameMotion(u64 program_id);
+bool SaveGameMotion(u64 program_id, const GameMotion& motion);
 
 /// Player 1 / handheld settings for `style` (before HIDCore().ReloadInputDevices()). Handheld
 /// connects Eden's handheld controller instead of player 1 and undocks the console, like Eden's
@@ -123,12 +151,27 @@ public:
     void SetOptions(const ControllerOptions& options);
     /// The running game's own right stick settings, over the options' (not saved here).
     void SetGameRightStick(const GameRightStick& game);
+    /// This game's own style, A/B/X/Y and dead zone over Options(). A new style reconnects
+    /// player 1 at once, unless `reconnect` is false (at boot, where the settings already hold it).
+    void SetGameControllerBasics(const GameControllerBasics& game, bool reconnect = true);
+    [[nodiscard]] GameControllerBasics GameControllerBasicsSettings();
     [[nodiscard]] GameRightStick GameRightStickSettings();
+    /// The running game's own rumble settings, over the options' (not saved here).
+    void SetGameRumble(const GameRumble& game);
+    [[nodiscard]] GameRumble GameRumbleSettings();
+    /// The running game's emulated gyro (not saved here). While on, the gyro stick and the shake
+    /// button (ControllerOptions) no longer reach the game.
+    void SetMotion(const GameMotion& motion);
+    [[nodiscard]] GameMotion Motion();
+    /// What the on-screen controller shows now. Any thread.
+    [[nodiscard]] MotionViewState MotionView();
 
 private:
     void Run(std::stop_token stop);
     /// The style the guest currently sees; in Auto, switches to one the game supports first.
     ConsoleControllerStyle SyncControllerStyle();
+    /// Options() with this game's own style, A/B/X/Y and dead zone: what the game plays with.
+    [[nodiscard]] ControllerOptions PlayedOptions();
 
     std::shared_ptr<InputCommon::VirtualGamepad> gamepad;
     std::shared_ptr<InputCommon::VirtualAmiibo> amiibo;
@@ -136,8 +179,12 @@ private:
     std::mutex options_mutex;
     ControllerOptions options;
     GameRightStick game_right_stick; // Guarded by options_mutex.
+    GameControllerBasics game_basics; // Guarded by options_mutex.
+    GameMotion game_motion;          // Guarded by options_mutex.
+    GameRumble game_rumble;          // Guarded by options_mutex.
+    std::mutex motion_mutex;
+    MotionViewState motion_view; // Guarded by motion_mutex.
     std::atomic<bool> style_changed{};
-    bool extra_players{true}; // Settings > System; read once per game, before the input thread.
     std::atomic<bool> menu_open{};
     std::atomic<u8> menu_prompt_mapping{};
     std::mutex menu_mutex;

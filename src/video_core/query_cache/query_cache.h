@@ -260,7 +260,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     };
     u8* pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
     u8* pointer_timestamp = impl->device_memory.template GetPointer<u8>(cpu_addr + 8);
-    bool is_synced = (Settings::IsGPUFenceBehaviorDefault() ? !Settings::IsGPULevelHigh() : !Settings::IsGPUFenceBehaviorBalanced() && !Settings::IsGPUFenceBehaviorAccurate()) && is_fence;
+    // Synced at once only under Immediate, as FenceManager::SignalFence: the GPU accuracy no
+    // longer turns Default (Safe and Wait) into Immediate.
+    bool is_synced = !Settings::IsGPUFenceBehaviorDefault() && !Settings::IsGPUFenceBehaviorBalanced() &&
+                     !Settings::IsGPUFenceBehaviorAccurate() && is_fence;
     std::function<void()> operation([this, is_synced, streamer, query_base = query, query_location,
                                      pointer, pointer_timestamp] {
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
@@ -320,6 +323,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         auto it_current = sub_container.find(base);
         if (it_current == sub_container.end()) {
             sub_container.insert_or_assign(base, query_location);
+            cached_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         auto* old_query = impl->ObtainQuery(it_current->second);
@@ -349,6 +353,7 @@ void QueryCacheBase<Traits>::UnregisterPending() {
             if (it2 != it1->second.end()) {
                 if (it2->second.raw == loc.raw) {
                     it1->second.erase(it2);
+                    cached_entries.fetch_sub(1, std::memory_order_relaxed);
                 }
             }
         }

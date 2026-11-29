@@ -18,6 +18,8 @@ add_executable(jadyx WIN32
     app/boot_settings.cpp
     app/boot_settings.h
     app/boot_state.h
+    app/freeze_watch.cpp
+    app/freeze_watch.h
     app/headless_emu_window.h
     app/session_memory.cpp
     app/session_memory.h
@@ -62,6 +64,7 @@ add_executable(jadyx WIN32
     library/uwp_library_canvas.h
     library/uwp_library.h
     library/game_library.h
+    library/controller_sections.h
     library/library_layout.h
     library/uwp_library_metadata.cpp
     library/uwp_library_metadata.h
@@ -109,6 +112,7 @@ add_executable(jadyx WIN32
     # Settings > Graphics and each game's own.
     settings/graphics_settings.h
     settings/graphics_page.h
+    settings/online_page.h
     ui/text_entry.h
     ui/text_entry_panel.cpp
     ui/text_entry_panel.h
@@ -123,6 +127,8 @@ add_executable(jadyx WIN32
     storage/atomic_file.h
     storage/utf8.h
     # Drawing shared by the library and the in-game menu (real text over the paused game).
+    ui/qr_code.cpp
+    ui/qr_code.h
     ui/ui_icon.h
     ui/ui_fonts.cpp
     ui/ui_fonts.h
@@ -131,6 +137,16 @@ add_executable(jadyx WIN32
     ui/ui_painter.cpp
     ui/ui_painter.h
     ui/tween.h
+    game/motion_view.cpp
+    game/motion_view.h
+    input/motion_emu.h
+    input/dsu_protocol.h
+    input/dsu_client.cpp
+    input/dsu_client.h
+    input/dsu_status.h
+    input/dsu_text.h
+    input/rumble_settings.h
+    input/controller_basics.h
     game/game_menu_surface.cpp
     game/game_menu_surface.h
     game/game_screenshot.cpp
@@ -209,6 +225,34 @@ add_executable(jadyx WIN32
     mods/mod_thumbnails.cpp
     mods/mod_thumbnails.h
     network/http.cpp
+    network/icmp_echo.cpp
+    network/icmp_echo.h
+    network/nextendo/api_types.cpp
+    network/nextendo/api_types.h
+    network/nextendo/bcat_package.cpp
+    network/nextendo/bcat_package.h
+    network/nextendo/bcat_sync.cpp
+    network/nextendo/bcat_sync.h
+    network/nextendo/catalog_rows.cpp
+    network/nextendo/catalog_rows.h
+    network/nextendo/link_monitor.cpp
+    network/nextendo/link_monitor.h
+    network/nextendo/link_stats.cpp
+    network/nextendo/link_stats.h
+    network/nextendo/network_mode.h
+    network/nextendo/pkce.cpp
+    network/nextendo/pkce.h
+    network/nextendo/preferences.cpp
+    network/nextendo/preferences.h
+    network/nextendo/service.cpp
+    network/nextendo/service.h
+    network/nextendo/session.cpp
+    network/nextendo/session.h
+    network/error_report.cpp
+    network/error_report.h
+    network/online_rooms.cpp
+    network/online_rooms.h
+    network/room_ping.h
     updates/package_validation.cpp
     updates/package_deployment.cpp
     updates/update_storage.cpp
@@ -231,7 +275,7 @@ endif()
 # directly so the dependency graph is explicit. frontend_common provides PlayTimeManager (pulled by
 # core's NS query service); input_common the virtual_gamepad engine that uwp_input.cpp feeds;
 # dynarmic the JIT's committed code size for the diag's memory split.
-target_link_libraries(jadyx PRIVATE common core video_core audio_core frontend_common hid_core
+target_link_libraries(jadyx PRIVATE common core network video_core audio_core frontend_common hid_core
                                         input_common SDL3::SDL3 dynarmic::dynarmic LibArchive::Read
                                         OpenSSL::Crypto zstd::zstd)
 
@@ -246,12 +290,64 @@ target_link_libraries(jadyx PRIVATE iphlpapi ws2_32 crypt32 user32)
 # The HostMemory *FromApp path keys off this for the common headers it includes here too.
 target_compile_definitions(jadyx PRIVATE YUZU_UWP_APPCONTAINER=1)
 
+# Error report collector: its address comes from the build machine (env JADYX_REPORT_URL), never
+# from the repository, and goes into the binary XOR-masked so it is not a plain string. Without
+# the variable the reports are off. Read at configure time: re-run CMake after changing it.
+set(JADYX_REPORT_SEED 167)
+set(JADYX_REPORT_STEP 59)
+set(_report_url "$ENV{JADYX_REPORT_URL}")
+set(_report_bytes "")
+# Values piped through Windows PowerShell arrive with a UTF-8 BOM and a trailing newline. Either
+# one baked into the binary makes every report go to an address that does not exist.
+string(STRIP "${_report_url}" _report_url)
+string(HEX "${_report_url}" _report_hex)
+if (_report_hex MATCHES "^efbbbf")
+    string(SUBSTRING "${_report_url}" 3 -1 _report_url)
+    string(STRIP "${_report_url}" _report_url)
+    string(HEX "${_report_url}" _report_hex)
+endif()
+string(LENGTH "${_report_hex}" _report_hex_len)
+math(EXPR _report_len "${_report_hex_len} / 2")
+if (_report_len GREATER 0)
+    if (NOT _report_url MATCHES "^https?://[^ \t\r\n]+$")
+        message(FATAL_ERROR "jadyx: JADYX_REPORT_URL is not a plain http(s) URL")
+    endif()
+    math(EXPR _report_last "${_report_len} - 1")
+    foreach (_i RANGE ${_report_last})
+        math(EXPR _at "${_i} * 2")
+        string(SUBSTRING "${_report_hex}" ${_at} 2 _byte)
+        math(EXPR _masked "0x${_byte} ^ ((${JADYX_REPORT_SEED} + ${_i} * ${JADYX_REPORT_STEP}) % 256)"
+             OUTPUT_FORMAT HEXADECIMAL)
+        string(APPEND _report_bytes "${_masked},")
+    endforeach()
+    message(STATUS "jadyx: error reports on")
+else()
+    message(STATUS "jadyx: error reports off (JADYX_REPORT_URL not set)")
+endif()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/jadyx_report_endpoint.h" CONTENT
+"// Generated by src/jadyx/CMakeLists.txt from JADYX_REPORT_URL. Do not commit.
+#pragma once
+#include <array>
+#include <cstdint>
+namespace Jadyx::ErrorReport::Endpoint {
+inline constexpr unsigned Seed = @JADYX_REPORT_SEED@;
+inline constexpr unsigned Step = @JADYX_REPORT_STEP@;
+inline constexpr std::array<std::uint8_t, @_report_len@> Masked{@_report_bytes@};
+}
+")
+target_include_directories(jadyx PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 # C++/WinRT needs C++20 + exceptions.
 target_compile_features(jadyx PRIVATE cxx_std_20)
 if (MSVC)
     target_compile_options(jadyx PRIVATE /EHsc)
     # AppContainer executable: required for a sideloadable UWP package.
     target_link_options(jadyx PRIVATE /APPCONTAINER)
+    # 8 MiB stack reserve for every thread created with the default size (ours, the pipeline
+    # workers, and the driver's own). The driver's shader compiler recursed past the 1 MiB default
+    # on pixel shaders with large private arrays and the process died of a stack overflow. Only
+    # address space is reserved; pages are committed as the stack grows.
+    target_link_options(jadyx PRIVATE /STACK:8388608)
     # CRT bridge for the two bundled prebuilt deps that are /MT and have NO from-source path on Windows:
     # ffmpeg (Eden disables YUZU_USE_EXTERNAL_FFMPEG on WIN32) and SDL3. They inject /DEFAULTLIB:LIBCMT,
     # which the /MD Store-CRT app can't satisfy; ignoring it forces their CRT symbols onto the app's

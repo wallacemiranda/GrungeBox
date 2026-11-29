@@ -31,10 +31,13 @@
 #include "common/windows/sampling_profiler.h"
 #include "dynarmic/interface/code_memory.h"
 #include "dynarmic/interface/jit_profile.h"
+#include "jadyx/game/game_menu.h"
 #include "video_core/cpu_write_queue.h"
+#include "video_core/gpu_fast_paths.h"
 #include "video_core/diagnostics/full_capture.h"
 #include "video_core/fence_manager.h"
 #include "video_core/frame_pipeline.h"
+#include "video_core/geometry_hunt.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_written_pages.h"
 #include "video_core/macro.h"
@@ -43,6 +46,7 @@
 #include "video_core/query_cache.h"
 #include "video_core/rasterizer_download_area.h"
 #include "video_core/readback_trace.h"
+#include "video_core/semaphore_order.h"
 #include "video_core/renderer_d3d12/d3d12_async_pipelines.h"
 #include "video_core/renderer_d3d12/d3d12_frame_gen_pacer.h"
 #include "video_core/renderer_d3d12/d3d12_pipeline_key_mode.h"
@@ -132,9 +136,17 @@ void ApplyGameGraphics(Core::System& system, const BootConfig& config, const Gam
     system.CoreTiming().SetGuestClockPercent(clock_percent);
     const bool exact_gpu_reads = config.exact_gpu_reads.value_or(game.exact_gpu_reads);
     VideoCore::SetExactGpuReads(exact_gpu_reads);
+    // Read by the texture cache at its next frame: in game it reloads the misread arrays the new
+    // cap moves between BC and RGBA8.
+    VideoCommon::RequestAstcArrayRgbaCap(u64{graphics.astc_array_cap_mib} << 20);
+    VideoCore::SemaphoreOrder::SetMode(config.semaphore_order_strict
+                                           ? VideoCore::SemaphoreOrder::Mode::Strict
+                                           : VideoCore::SemaphoreOrder::Mode::Supersede);
     WriteDiag("graphics: guest clock " + std::to_string(clock_percent) + " %, exact GPU reads " +
               (exact_gpu_reads ? "on" : "off") + ", CPU write queue " +
-              (config.cpu_write_defer == VideoCore::FramePipeline::Mode::Off ? "off" : "on") + ", upscaling " +
+              (config.cpu_write_defer == VideoCore::FramePipeline::Mode::Off ? "off" : "on") +
+              ", GPU thread fast paths " + (config.gpu_fast_paths ? "on" : "off") +
+              ", queue every CPU write " + (config.cpu_write_all ? "on" : "off") + ", upscaling " +
               (config.upscaling ? std::string{"from boot.cfg"} : I18n::ToUtf8(I18n::Tr(UpscalingText(graphics.upscaling)))) +
               ", frame generation " +
               (config.frame_gen ? std::string{"from boot.cfg"} : std::string{graphics.frame_gen ? "auto" : "off"}) +
@@ -144,7 +156,19 @@ void ApplyGameGraphics(Core::System& system, const BootConfig& config, const Gam
                                                     : graphics.shaders == ShaderBuild::Balanced ? "balanced"
                                                                                                 : "wait"}) +
               ", GPU fence " +
-              (config.gpu_fence ? std::string{"from boot.cfg"} : I18n::ToUtf8(I18n::Tr(GpuFenceText(graphics.gpu_fence)))));
+              (config.gpu_fence ? std::string{"from boot.cfg"} : I18n::ToUtf8(I18n::Tr(GpuFenceText(graphics.gpu_fence)))) +
+              ", ASTC array RGBA8 cap " + std::to_string(graphics.astc_array_cap_mib) + " MiB");
+}
+
+void ApplyRunningCoreMap(const BootConfig& config, bool fixed) {
+    if (config.cpu_pin_from_boot_cfg) {
+        WriteDiag("menu: core map comes from boot.cfg, not changed");
+        return;
+    }
+    Common::Windows::SetCpuPinMap(fixed ? Common::Windows::CpuPinTopology : Common::Windows::CpuPinDefault);
+    const std::size_t moved = Common::Windows::RepinNamedThreads();
+    WriteDiag(std::string{"menu: "} + (fixed ? "fixed core map (topology)" : "core map GPU thread only") + ", " +
+              std::to_string(moved) + " threads moved | " + Common::Windows::CpuPinReport());
 }
 
 /// The advanced graphics that can change while the game runs, those that differ from `before`.
@@ -182,7 +206,14 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
               std::to_string(std::chrono::duration<double, std::milli>(timer_resolution).count()) +
               " ms");
     WriteDiag("step: CPU " + CpuSetReport());
-    // Read by each emulator thread when it is named.
+    // Read by each emulator thread when it is named. Set on every session: the library runs
+    // several games in one process, each with its own choice.
+    if (!config.cpu_pin_from_boot_cfg) {
+        Common::Windows::SetCpuPinMap(config.fixed_core_map ? Common::Windows::CpuPinTopology
+                                                            : Common::Windows::CpuPinDefault);
+        WriteDiag(config.fixed_core_map ? "step: fixed core map (topology)"
+                                        : "step: core map GPU thread only, the rest float");
+    }
     Common::Windows::SetCpuPin(config.cpu_pin);
     if (config.cpu_probe) Jadyx::RunCpuProbe(WriteDiag);
     ApplyHeadlessBootSettings(config.null_renderer ? BootSurface{} : surface);
@@ -251,6 +282,7 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
         .fill_pages = config.guest_swap_fill_pages,
         .prefetch = config.guest_swap_prefetch,
         .pause_fill = config.guest_swap_pause_fill,
+        .pause_hosts = config.guest_swap_pause_hosts,
     });
     // Keep the shared setting for other backends. D3D12 prepares on workers and always waits
     // for the exact PSO when a dependent draw reaches the command stream.
@@ -263,10 +295,12 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
               (fastmem_enabled ? " (hot " + std::to_string(config.fastmem_hot_mib) + " MiB)" : "") +
               ", D3D12 pipeline workers on, dependent draws preserved" +
               ", JIT cache " + std::to_string(config.jit_cache_mib) + " MiB per core" +
-              ", guest memory accesses " + (config.jit_thunks ? "through thunks" : "inline"));
+              ", guest memory accesses " + (config.jit_thunks ? "through thunks" : "inline") +
+              (config.jit_shared_cache ? ", one JIT cache shared by the cores" : ""));
     D3D12::SetTracedFrame(config.traced_frame, config.traced_frames);
     D3D12::SetMaterialProbe(config.material_probe_x, config.material_probe_y);
     D3D12::SetMaterialCaptureFrame(config.material_capture_frame);
+    D3D12::SetMaterialCaptureFrames(config.material_capture_frames);
     D3D12::SetMaterialGpuProbeEnabled(config.material_gpu_probe);
     D3D12::SetMaterialSnapshotShaders(config.material_snapshot_ps[0], config.material_snapshot_ps[1]);
     D3D12::SetMaterialSnapshotVertexCounts(config.material_snapshot_vertices[0], config.material_snapshot_vertices[1]);
@@ -277,10 +311,14 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
     Core::SetJitCodeCacheSize(config.jit_cache_mib << 20);
     Dynarmic::SetCodeCacheCap(0);
     Dynarmic::SetDualMappedCode(config.jit_dual_map);
+    Dynarmic::SetLockedCode(config.jit_lock_code);
+    Dynarmic::SetLockedExecView(config.jit_lock_exec);
     Core::SetPageTableExclusives(config.inline_exclusives);
     Core::SetPageTableThunks(config.jit_thunks);
+    Core::SetJitSharedCodeCache(config.jit_shared_cache);
     D3D12::SetAppMemoryQuery(QueryAppMemory);
     D3D12::SetBcArrayDecode(!config.bc_arrays_native);
+    D3D12::SetBc3dDecode(config.bc_3d_mode);
     D3D12::SetTextureMemoryCap(u64{config.texture_cap_mib} << 20);
     D3D12::SetTextureMemoryLine(
         u64{config.texture_cap_line_mib.value_or(config.guest_swap_watch_mib + 256)} << 20);
@@ -295,18 +333,20 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
     D3D12::SetWaitSmallDraws(config.wait_small_draws);
     D3D12::SetPipelineWorkers(config.pso_workers);
     D3D12::SetPipelineBootWorkers(config.pso_boot_workers);
+    D3D12::SetPipelineBuildPriority(config.pso_priority, config.pso_boost);
+    D3D12::SetPipelineBuildLend(config.pso_lend);
     D3D12::SetPsoBlobs(config.pso_blobs);
     D3D12::SetCachedStaging(config.cached_staging);
     D3D12::SetCpuTextureWrites(config.cpu_texture_writes);
     // RGBA8 ASTC made loading frames upload 150-260 MiB at once and the console run out of memory
     // (0.2.50): textures become BC3 (a quarter of the memory), 2D arrays too unless
-    // astc_arrays=rgba (BootConfig::astc_arrays_rgba), all decoded and encoded on the GPU.
+    // they turn out misread (BootConfig::astc_arrays), all decoded and encoded on the GPU.
     const bool astc_rgba = config.astc == BootConfig::Astc::Cpu ||
                            config.astc == BootConfig::Astc::GpuRgba;
     Settings::values.astc_recompression.SetValue(astc_rgba
                                                      ? Settings::AstcRecompression::Uncompressed
                                                      : Settings::AstcRecompression::Bc3);
-    VideoCommon::SetAstcArrayRecompression(!config.astc_arrays_rgba);
+    VideoCommon::SetAstcArrayMode(static_cast<VideoCommon::AstcArrayMode>(config.astc_arrays));
     VideoCommon::SetOpaqueAstcToBc1(!config.astc_opaque_bc3);
     D3D12::SetAstcDropTopLevel(config.astc_drop_mip0);
     // The compute decoder was opt-in until its dispatches set spirv_to_dxil's compute runtime data
@@ -326,11 +366,20 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
     D3D12::SetCloseProbeEnabled(config.close_probe);
     D3D12::SetPipelineEviction(config.pso_eviction);
     D3D12::SetPipelinePrewarm(config.pso_prewarm);
-    D3D12::SetTransformFeedbackStorage(config.xfb_storage);
     Tegra::SetIndirectMacroCpuRead(config.indirect_macro_cpu);
     VideoCommon::force_occlusion_visible.store(config.occlusion_force_visible,
                                                std::memory_order_relaxed);
     D3D12::SetDiagUavSync(config.uav_sync);
+    D3D12::SetGlitchFrames(config.glitch_frames);
+    VideoCommon::ReadbackTrace::SetPreciseCpuWrites(config.precise_writes);
+    D3D12::SetShuffleWaveUniform(config.shuffle_wave_uniform);
+    D3D12::SetTextureRemap(config.texture_remap);
+    D3D12::SetWaveSelfTest(config.glitch_hunt_menu);
+    VideoCommon::GeoHunt::Configure(config.geo_hunt, config.geo_hunt_check_kb, config.geo_hunt_upload_kb);
+    if (config.geo_hunt) {
+        VideoCommon::GeoHunt::ConfigureAudit(0);
+    }
+    VideoCommon::GeoHunt::ConfigureOob(config.geo_oob, config.geo_oob && config.geo_oob_fix);
     VideoCommon::SetMipRenderTargets(config.mip_render_targets);
     VideoCommon::SetRenderTargetInheritance(config.render_target_inheritance);
     VideoCommon::SetReclaimSupersededImages(config.reclaim_superseded_images);
@@ -344,6 +393,7 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
     VideoCommon::FullCapture::Enable(config.full_gpu_capture);
     VideoCommon::FullCapture::RequestSelfTest(config.full_gpu_capture_self_test);
     VideoCommon::FullCapture::SetTargetsAfterOnly(config.full_gpu_capture_targets_after);
+    VideoCommon::FullCapture::SetShaderFilter(config.full_gpu_capture_ps);
     VideoCommon::ReadbackTrace::SetWriteOrigins(config.buffer_write_origins);
     if (config.full_gpu_capture) {
         const auto version = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
@@ -391,6 +441,8 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
     D3D12::SetPsoBudget(config.pso_budget);
     D3D12::SetPsoLoading(config.pso_loading);
     VideoCommon::CpuWriteQueue::SetMode(config.cpu_write_defer);
+    VideoCore::FastPaths::SetEnabled(config.gpu_fast_paths);
+    VideoCommon::CpuWriteQueue::SetAllWrites(config.cpu_write_all);
     VideoCommon::CpuWriteQueue::EnableTest(config.cpu_write_test);
     // The JIT load table and the write queue trust the bitmap, so it is kept for them too.
     VideoCommon::GpuWrittenPages::SetEnabled(
@@ -417,6 +469,29 @@ void ApplyBootConfig(const BootConfig& config, const BootSurface& surface, bool 
                   ? "step: logging up, renderer Direct3D12 on a " + std::to_string(surface.width) +
                         "x" + std::to_string(surface.height) + " CoreWindow"
                   : std::string("step: logging up, renderer Null"));
+}
+
+GlitchToggles GlitchTogglesOf(const BootConfig& config) {
+    return {.a2c_shader = config.a2c_shader,
+            .precise_writes = config.precise_writes};
+}
+
+void ApplyGlitchToggles(const GlitchToggles& before, const GlitchToggles& now) {
+    const auto log = [](const char* name, bool was, bool is) {
+        if (was != is) {
+            WriteDiag(fmt::format("menu: glitch A/B {} {}", name, is ? "on" : "off"));
+        }
+    };
+    log("a2c_shader", before.a2c_shader, now.a2c_shader);
+    log("precise_writes", before.precise_writes, now.precise_writes);
+    log("array_own_memory", before.array_own_memory, now.array_own_memory);
+    log("array_rewrite", before.array_rewrite, now.array_rewrite);
+    // Each is read at use: draws after this take the new value, and pipelines whose key depends
+    // on it (a2c_shader) are built on first use.
+    D3D12::SetShaderAlphaToCoverage(now.a2c_shader);
+    VideoCommon::ReadbackTrace::SetPreciseCpuWrites(now.precise_writes);
+    D3D12::SetArrayOwnMemory(now.array_own_memory);
+    D3D12::SetArrayRewrite(now.array_rewrite);
 }
 
 } // namespace Jadyx

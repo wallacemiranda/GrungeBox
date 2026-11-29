@@ -96,7 +96,11 @@ add_library(video_core STATIC
     fence_manager.h
     frame_trace.cpp
     cpu_write_queue.h
+    buffer_cache/download_shadow.h
+    geometry_hunt.cpp
+    geometry_hunt.h
     frame_pipeline.h
+    gpu_fast_paths.h
     frame_trace.h
     gpu.cpp
     gpu.h
@@ -155,6 +159,7 @@ add_library(video_core STATIC
     texture_cache/image_base.h
     texture_cache/image_info.cpp
     texture_cache/image_info.h
+    texture_cache/image_limits.h
     texture_cache/image_view_base.cpp
     texture_cache/image_view_base.h
     texture_cache/image_view_info.cpp
@@ -512,9 +517,14 @@ if (ENABLE_D3D12)
         renderer_d3d12/diagnostics/d3d12_compute_inputs.h
         renderer_d3d12/diagnostics/d3d12_draw_hunt.cpp
         renderer_d3d12/diagnostics/d3d12_draw_hunt.h
+        renderer_d3d12/diagnostics/d3d12_glitch_hunt.cpp
+        renderer_d3d12/diagnostics/d3d12_glitch_hunt.h
+        renderer_d3d12/diagnostics/d3d12_rasterizer_glitch.cpp
         renderer_d3d12/diagnostics/d3d12_draw_trace.cpp
         renderer_d3d12/diagnostics/d3d12_local_memory_matrix.cpp
         renderer_d3d12/diagnostics/d3d12_local_memory_matrix.h
+        renderer_d3d12/diagnostics/d3d12_wave_selftest.cpp
+        renderer_d3d12/diagnostics/d3d12_wave_selftest.h
         renderer_d3d12/diagnostics/d3d12_full_capture.cpp
         renderer_d3d12/diagnostics/d3d12_frame_dump.cpp
         renderer_d3d12/diagnostics/d3d12_pipeline_diagnostics.cpp
@@ -591,6 +601,7 @@ if (ENABLE_D3D12)
         renderer_d3d12/d3d12_rasterizer_clear.cpp
         renderer_d3d12/d3d12_rasterizer_indirect.cpp
         renderer_d3d12/d3d12_rasterizer_state.cpp
+        renderer_d3d12/d3d12_reinterpreted_copies.h
         renderer_d3d12/d3d12_root_signature.cpp
         renderer_d3d12/d3d12_root_signature.h
         renderer_d3d12/d3d12_shader_compiler.cpp
@@ -601,11 +612,17 @@ if (ENABLE_D3D12)
         renderer_d3d12/d3d12_stream_output.h
         renderer_d3d12/d3d12_tess_emulation.cpp
         renderer_d3d12/d3d12_tess_emulation.h
+        renderer_d3d12/d3d12_vertex_layout.cpp
+        renderer_d3d12/d3d12_vertex_layout.h
+        renderer_d3d12/d3d12_vertex_realign.cpp
+        renderer_d3d12/d3d12_vertex_realign.h
+        renderer_d3d12/d3d12_view_cast.h
         renderer_d3d12/d3d12_memory_guard.h
         renderer_d3d12/d3d12_swapchain.cpp
         renderer_d3d12/d3d12_swapchain.h
         renderer_d3d12/d3d12_texture_cache.cpp
         renderer_d3d12/d3d12_texture_cache.h
+        renderer_d3d12/d3d12_astc_array_probe.cpp
         renderer_d3d12/d3d12_astc_gpu_decoder.cpp
         renderer_d3d12/d3d12_bcn_gpu_decoder.cpp
         renderer_d3d12/d3d12_gpu_unswizzle.cpp

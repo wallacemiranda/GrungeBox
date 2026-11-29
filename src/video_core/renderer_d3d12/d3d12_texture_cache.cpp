@@ -17,6 +17,7 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "video_core/diagnostics/full_capture.h"
 #include "video_core/frame_trace.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_d3d12/d3d12_barrier_batch.h"
@@ -39,7 +40,10 @@ bool logged_copy_left_after_uav_work{};
 std::optional<D3D12_RESOURCE_STATES> Image::DiagnosticState(ID3D12Resource* tracked_resource) const {
     if (!tracked_resource) return std::nullopt;
     if (tracked_resource == Handle()) return state;
-    if (tracked_resource == reinterpreted.Get()) return reinterpreted_state;
+    if (const size_t index = ReinterpretedIndex(tracked_resource);
+        index < reinterpreted_sync.Count()) {
+        return reinterpreted_states[index];
+    }
     if (tracked_resource == slice_array.Get()) return slice_array_state;
     if (tracked_resource == volume.Get()) return volume_state;
     if (tracked_resource == cube.Get()) return cube_state;
@@ -50,8 +54,9 @@ std::optional<D3D12_RESOURCE_STATES> Image::DiagnosticState(ID3D12Resource* trac
 void Image::DiagnosticTransition(ID3D12Resource* tracked_resource, D3D12_RESOURCE_STATES next) {
     if (!tracked_resource) throw std::runtime_error("null diagnostic resource");
     untouched = false;
-    auto* tracked = tracked_resource == Handle() ? &state : tracked_resource == reinterpreted.Get()
-        ? &reinterpreted_state : tracked_resource == slice_array.Get() ? &slice_array_state
+    const size_t copy = ReinterpretedIndex(tracked_resource);
+    auto* tracked = tracked_resource == Handle() ? &state : copy < reinterpreted_sync.Count()
+        ? &reinterpreted_states[copy] : tracked_resource == slice_array.Get() ? &slice_array_state
         : tracked_resource == volume.Get() ? &volume_state
         : tracked_resource == cube.Get() ? &cube_state : nullptr;
     if (tracked) {
@@ -119,6 +124,10 @@ void SetBcArrayDecode(bool enabled) {
     decode_bc_arrays.store(enabled, std::memory_order_relaxed);
 }
 
+void SetBc3dDecode(u8 mode) {
+    decode_bc_3d.store(mode, std::memory_order_relaxed);
+}
+
 void SetAstcGpuDecode(bool enabled) {
     gpu_astc_decode.store(enabled, std::memory_order_relaxed);
 }
@@ -142,6 +151,17 @@ void SetHeapCompaction(u64 bytes_per_frame) {
 HeapCompactionStats GetHeapCompactionStats() noexcept {
     return {heap_compaction_moved.load(std::memory_order_relaxed),
             heap_compaction_bytes.load(std::memory_order_relaxed)};
+}
+
+void SetArrayOwnMemory(bool enabled) {
+    array_own_memory.store(enabled, std::memory_order_relaxed);
+}
+
+void SetArrayRewrite(bool enabled) {
+    if (enabled && !array_rewrite.exchange(true, std::memory_order_relaxed)) {
+        array_rewrite_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+    array_rewrite.store(enabled, std::memory_order_relaxed);
 }
 
 
@@ -585,24 +605,34 @@ Image::Image(TextureCacheRuntime& runtime_, const VideoCommon::ImageInfo& info_,
     // Small BC1-3 textures read the guest's palette (SetSmallBcGuestPalette).
     const bool guest_palette =
         GetSmallBcGuestPalette() && IsSmallGuestPaletteBc(info_.format, guest_size_bytes);
-    if (!native_blocks && info_.type == ImageType::e2D && info_.num_samples == 1 &&
-        (unaligned_bc_extent || guest_palette ||
-         (decode_bc_arrays.load(std::memory_order_relaxed) && info_.resources.layers > 1))) {
-        if (const std::optional<FormatInfo> decoded = DecodedBcFormat(info_.format)) {
+    // BC 3D textures (SetBc3dDecode): the volume's depth slices may be misread like the layers of
+    // a BC 2D array. The GPU decoder writes 2D arrays only, so these decode on the CPU.
+    const u8 bc_3d_mode = decode_bc_3d.load(std::memory_order_relaxed);
+    const bool bc_3d = !native_blocks && info_.type == ImageType::e3D && info_.num_samples == 1 &&
+                       info_.size.depth > 1 &&
+                       (bc_3d_mode == 2 ||
+                        (bc_3d_mode == 1 && (info_.format == PixelFormat::BC6H_UFLOAT ||
+                                             info_.format == PixelFormat::BC6H_SFLOAT)));
+    if (bc_3d || (!native_blocks && info_.type == ImageType::e2D && info_.num_samples == 1 &&
+                  (unaligned_bc_extent || guest_palette ||
+                   (decode_bc_arrays.load(std::memory_order_relaxed) &&
+                    info_.resources.layers > 1)))) {
+        if (const std::optional<FormatInfo> decoded = DecodedBcFormat(info_.format, info_.type)) {
             format = *decoded;
             // The compute shader writes the texels from the guest blocks on upload; the CPU
             // decode (ConvertImage on the GPU thread) took up to hundreds of ms on area loads.
             const BlitImageHelper* const helper = runtime->blit_helper;
-            gpu_bc_decoded = gpu_bc_decode.load(std::memory_order_relaxed) && helper &&
-                             helper->CanDecodeBcn() && CanDecodeBcnOnGpu(info_.format);
+            gpu_bc_decoded = !bc_3d && gpu_bc_decode.load(std::memory_order_relaxed) &&
+                             helper && helper->CanDecodeBcn() &&
+                             CanDecodeBcnOnGpu(info_.format);
             static std::atomic<u32> gpu_images{};
             static std::atomic<u32> cpu_images{};
             const u32 count = (gpu_bc_decoded ? gpu_images : cpu_images)
                                   .fetch_add(1, std::memory_order_relaxed) + 1;
             if (count <= 4 || count % 64 == 0) {
-                LOG_INFO(Render, "D3D12: decoded BC {} {}x{} ({} layers) on the {}: {} on the GPU, "
-                         "{} on the CPU", info_.format, info_.size.width, info_.size.height,
-                         info_.resources.layers, gpu_bc_decoded ? "GPU" : "CPU",
+                LOG_INFO(Render, "D3D12: decoded BC {} {}x{}x{} ({} layers) on the {}: {} on the "
+                         "GPU, {} on the CPU", info_.format, info_.size.width, info_.size.height,
+                         info_.size.depth, info_.resources.layers, gpu_bc_decoded ? "GPU" : "CPU",
                          gpu_images.load(std::memory_order_relaxed),
                          cpu_images.load(std::memory_order_relaxed));
             }
@@ -610,7 +640,7 @@ Image::Image(TextureCacheRuntime& runtime_, const VideoCommon::ImageInfo& info_,
     }
     if (VideoCore::Surface::IsPixelFormatASTC(info_.format)) {
         // Per image: arrays may stay RGBA8 when the rest is recompressed (see
-        // VideoCommon::SetAstcArrayRecompression).
+        // VideoCommon::AstcArrayMode).
         format = AstcFormatFor(info_);
         // How much the opaque images re-encoded as BC1 and the alpha masks as BC4 save
         // (VideoCommon::SetOpaqueAstcToBc1).
@@ -800,12 +830,15 @@ void Image::ReleaseResources() {
     if (runtime && cube) {
         runtime->scheduler.DeferRelease(std::move(cube));
     }
-    if (runtime && reinterpreted) {
-        runtime->scheduler.DeferRelease(std::move(reinterpreted));
+    for (size_t index = 0; index < reinterpreted_sync.Count(); ++index) {
+        if (runtime && reinterpreted[index]) {
+            runtime->scheduler.DeferRelease(std::move(reinterpreted[index]));
+        }
+        if (runtime && reinterpreted_snapshots[index]) {
+            runtime->scheduler.DeferRelease(std::move(reinterpreted_snapshots[index]));
+        }
     }
-    if (runtime && reinterpreted_snapshot) {
-        runtime->scheduler.DeferRelease(std::move(reinterpreted_snapshot));
-    }
+    reinterpreted_sync = {};
     guest_blocks.reset();
     depth_feedback.reset();
 }
@@ -846,21 +879,23 @@ Image& Image::operator=(Image&& other) noexcept {
         volume = std::move(other.volume);
         volume_state = other.volume_state;
         volume_version = other.volume_version;
+        volume_level_bias = other.volume_level_bias;
+        volume_unsupported = other.volume_unsupported;
         cube = std::move(other.cube);
         cube_state = other.cube_state;
         cube_version = other.cube_version;
         reinterpreted = std::move(other.reinterpreted);
-        reinterpreted_state = other.reinterpreted_state;
-        reinterpreted_version = other.reinterpreted_version;
-        reinterpreted_ahead = other.reinterpreted_ahead;
-        reinterpreted_snapshot = std::move(other.reinterpreted_snapshot);
+        reinterpreted_families = other.reinterpreted_families;
+        reinterpreted_states = other.reinterpreted_states;
+        reinterpreted_snapshots = std::move(other.reinterpreted_snapshots);
+        reinterpreted_sync = std::exchange(other.reinterpreted_sync, {});
     }
     return *this;
 }
 
-Image::SnapshotCopy Image::PrepareColorSnapshot(bool reinterpreted_view, s32 first_level,
-                                                s32 num_levels) {
-    if (!reinterpreted_view) {
+Image::SnapshotCopy Image::PrepareColorSnapshot(ID3D12Resource* reinterpreted_copy,
+                                                s32 first_level, s32 num_levels) {
+    if (!reinterpreted_copy) {
         const s32 begin = std::clamp(first_level, 0, 63);
         const s32 end = std::clamp(first_level + std::max(num_levels, 1), begin + 1, 64);
         const u64 below_end = end >= 64 ? ~u64{} : (u64{1} << end) - 1;
@@ -888,30 +923,31 @@ Image::SnapshotCopy Image::PrepareColorSnapshot(bool reinterpreted_view, s32 fir
     }
     // The view's SRV is in the reinterpreted copy's family, which a copy of the image (in the
     // image's own) does not take: the snapshot is of the copy instead.
-    if (!runtime || !reinterpreted) {
+    const size_t index = ReinterpretedIndex(reinterpreted_copy);
+    if (!runtime || index == reinterpreted_sync.Count()) {
         return SnapshotCopy::Failed;
     }
     constexpr D3D12_RESOURCE_STATES READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     auto* const commands = runtime->scheduler.CommandList();
-    if (reinterpreted_snapshot) {
-        TransitionBuffer(commands, reinterpreted_snapshot.Get(), READ,
-                         D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12Resource>& snapshot = reinterpreted_snapshots[index];
+    if (snapshot) {
+        TransitionBuffer(commands, snapshot.Get(), READ, D3D12_RESOURCE_STATE_COPY_DEST);
     } else {
-        D3D12_RESOURCE_DESC desc = reinterpreted->GetDesc();
+        D3D12_RESOURCE_DESC desc = reinterpreted_copy->GetDesc();
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
         const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
         if (FAILED(runtime->device.Get()->CreateCommittedResource(
                 &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                IID_PPV_ARGS(&reinterpreted_snapshot)))) {
-            reinterpreted_snapshot.Reset();
+                IID_PPV_ARGS(&snapshot)))) {
+            snapshot.Reset();
             return SnapshotCopy::Failed;
         }
     }
-    RefreshReinterpreted();
-    TransitionReinterpreted(D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->CopyResource(reinterpreted_snapshot.Get(), reinterpreted.Get());
-    TransitionBuffer(commands, reinterpreted_snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READ);
+    RefreshReinterpreted(index);
+    TransitionReinterpreted(index, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    commands->CopyResource(snapshot.Get(), reinterpreted_copy);
+    TransitionBuffer(commands, snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READ);
     Transition(D3D12_RESOURCE_STATE_RENDER_TARGET);
     return SnapshotCopy::Full;
 }
@@ -931,7 +967,7 @@ Image* Image::RefreshSnapshot(u64 wanted, SnapshotCopy* copy) {
         // A new allocation holds nothing of the image yet.
         depth_feedback_stale = ~u64{};
     }
-    if (reinterpreted_ahead || needs_placed_init) {
+    if (ReinterpretedAhead() || needs_placed_init) {
         // The transition to COPY_SOURCE rewrites the whole image before the copy.
         depth_feedback_stale = ~u64{};
     }
@@ -1011,7 +1047,7 @@ Image* Image::PrepareDepthFeedback() {
 void Image::TransitionTarget(s32 level, D3D12_RESOURCE_STATES next, BarrierBatch* batch) {
     const u64 stale = depth_feedback_stale;
     // Writing back the reinterpreted copy or initializing a placed resource rewrites every level.
-    const bool rewrites = reinterpreted_ahead || needs_placed_init;
+    const bool rewrites = ReinterpretedAhead() || needs_placed_init;
     Transition(next, batch);
     if (rewrites) {
         return;
@@ -1051,16 +1087,17 @@ void Image::Transition(D3D12_RESOURCE_STATES next, BarrierBatch* batch) {
         D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
         D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_COPY_DEST |
         D3D12_RESOURCE_STATE_RESOLVE_DEST;
-    if ((next & WRITE_STATES) != 0 || reinterpreted_ahead || needs_placed_init) {
+    const bool ahead = ReinterpretedAhead();
+    if ((next & WRITE_STATES) != 0 || ahead || needs_placed_init) {
         // Any write but a target's (TransitionTarget) outdates the whole snapshot.
         depth_feedback_stale = ~u64{};
     }
-    if (reinterpreted_ahead || needs_placed_init) {
+    if (ahead || needs_placed_init) {
         // Both record commands on the image: its pending barriers must come first.
         if (batch) {
             batch->Flush();
         }
-        if (reinterpreted_ahead) {
+        if (ahead) {
             WriteBackReinterpreted();
         }
         if (needs_placed_init) {
@@ -1214,17 +1251,132 @@ bool Image::Relocate(const std::vector<bool>& avoid) {
     return true;
 }
 
+bool Image::MoveToOwnMemory() {
+    if (!resource || !resource_allocation || gc_readback) return false;
+    D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    desc.Alignment = 0;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> moved;
+    if (FAILED(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&moved)))) {
+        return false;
+    }
+    Transition(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    runtime->scheduler.CommandList()->CopyResource(moved.Get(), resource.Get());
+    runtime->texture_allocator.DeferRelease(
+        {std::move(resource), std::move(resource_allocation), true});
+    resource = std::move(moved);
+    cpu_writable = false;
+    untouched = false;
+    needs_placed_init = false;
+    state = D3D12_RESOURCE_STATE_COPY_DEST;
+    uav_work = 0;
+    left_uav_in_work = 0;
+    ++write_version;
+    return true;
+}
+
+void Image::RewriteThroughCopy() {
+    if (!resource || gc_readback) return;
+    D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    desc.Alignment = 0;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> scratch;
+    if (FAILED(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&scratch)))) {
+        return;
+    }
+    Transition(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    auto* const commands = runtime->scheduler.CommandList();
+    commands->CopyResource(scratch.Get(), resource.Get());
+    const D3D12_RESOURCE_BARRIER to_source{
+        .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {.pResource = scratch.Get(),
+                       .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                       .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST,
+                       .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    commands->ResourceBarrier(1, &to_source);
+    Transition(D3D12_RESOURCE_STATE_COPY_DEST);
+    commands->CopyResource(resource.Get(), scratch.Get());
+    runtime->scheduler.DeferRelease(std::move(scratch));
+    ++write_version;
+}
+
+bool TextureCacheRuntime::ArrayExperimentsOn() const noexcept {
+    return array_own_memory.load(std::memory_order_relaxed) ||
+           array_rewrite.load(std::memory_order_relaxed);
+}
+
+bool TextureCacheRuntime::ArrayExperiment(Image& image) {
+    using namespace VideoCore::Surface;
+    if (image.info.type != VideoCommon::ImageType::e2D || image.info.resources.layers < 8 ||
+        !image.Handle()) {
+        return false;
+    }
+    // The resource's own format: ASTC arrays are recompressed to BC1/BC3/BC4 on the host.
+    const DXGI_FORMAT resource_format = image.Handle()->GetDesc().Format;
+    const bool host_bc = (resource_format >= DXGI_FORMAT_BC1_TYPELESS &&
+                          resource_format <= DXGI_FORMAT_BC5_SNORM) ||
+                         (resource_format >= DXGI_FORMAT_BC6H_TYPELESS &&
+                          resource_format <= DXGI_FORMAT_BC7_UNORM_SRGB);
+    if (!host_bc) {
+        return false;
+    }
+    static std::atomic<u32> moved_count{}, rewritten_count{};
+    bool moved = false;
+    if (array_own_memory.load(std::memory_order_relaxed) && image.MoveToOwnMemory()) {
+        moved = true;
+        const u32 count = moved_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        LOG_INFO(Render, "D3D12 array A/B: moved array @{:x} ({} layers) to its own memory ({})",
+                 image.gpu_addr, image.info.resources.layers, count);
+        VideoCommon::FullCapture::Event("array_own_memory", fmt::format(
+            "{{\"gpu\":{},\"layers\":{}}}", image.gpu_addr, image.info.resources.layers));
+    }
+    const u32 generation = array_rewrite_generation.load(std::memory_order_relaxed);
+    if (array_rewrite.load(std::memory_order_relaxed) &&
+        (image.rewritten_version != image.DiagnosticWriteVersion() ||
+         image.rewritten_generation != generation)) {
+        image.RewriteThroughCopy();
+        image.rewritten_version = image.DiagnosticWriteVersion();
+        image.rewritten_generation = generation;
+        const u32 count = rewritten_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 64 || count % 256 == 0) {
+            LOG_INFO(Render, "D3D12 array A/B: rewrote array @{:x} ({} layers) in place ({})",
+                     image.gpu_addr, image.info.resources.layers, count);
+        }
+        VideoCommon::FullCapture::Event("array_rewrite", fmt::format(
+            "{{\"gpu\":{},\"layers\":{}}}", image.gpu_addr, image.info.resources.layers));
+    }
+    return moved;
+}
+
+namespace {
+/// Commits a texture for a copy of an image seen through another dimension or layer count.
+/// The desc comes from the image's GetDesc(), which keeps the image's placement alignment:
+/// 4 KiB for small placed textures, valid only for that exact layout. A 3D or six-layer copy of
+/// such an image no longer fits 64 KiB, and D3D12 rejects it with E_INVALIDARG, so the copy
+/// takes the default alignment.
+ComPtr<ID3D12Resource> CreateCopyTexture(ID3D12Device* device, D3D12_RESOURCE_DESC desc,
+                                         const char* what) {
+    desc.Alignment = 0;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> texture;
+    ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&texture)),
+                  what);
+    return texture;
+}
+} // Anonymous namespace
+
 ID3D12Resource* Image::SliceArray() {
     if (slice_array || !resource || info.type != ImageType::e3D) {
         return slice_array.Get();
     }
     D3D12_RESOURCE_DESC desc = resource->GetDesc();
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    ThrowIfFailed(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slice_array)),
-                  "Create 3D image slice array");
+    slice_array = CreateCopyTexture(runtime->device.Get(), desc, "Create 3D image slice array");
     CheckRemovedAfter(runtime->device.Get(), [&] {
         return fmt::format("creating the slice array of 3D image {} (format {} {}x{}x{} levels {})",
                            info.format, static_cast<u32>(desc.Format), desc.Width, desc.Height,
@@ -1238,29 +1390,52 @@ ID3D12Resource* Image::SliceArray() {
 }
 
 ID3D12Resource* Image::Volume() {
-    if (volume || !resource || info.type != ImageType::e2D) {
+    if (volume || volume_unsupported || !resource || info.type != ImageType::e2D) {
         return volume.Get();
     }
-    D3D12_RESOURCE_DESC desc = resource->GetDesc();
-    if (desc.DepthOrArraySize != 1 || desc.SampleDesc.Count > 1 ||
-        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+    const D3D12_RESOURCE_DESC image_desc = resource->GetDesc();
+    if (image_desc.DepthOrArraySize != 1 || image_desc.SampleDesc.Count > 1 ||
+        (image_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
         return nullptr;
     }
+    // 3D textures stop at 2048 texels a side: start at the first level that fits. The view
+    // shifts its levels by the same bias, so sampling reads the same texels from there down.
+    u32 bias = 0;
+    while (bias + 1 < image_desc.MipLevels &&
+           std::max<u64>(image_desc.Width >> bias, image_desc.Height >> bias) >
+               D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION) {
+        ++bias;
+    }
+    D3D12_RESOURCE_DESC desc = image_desc;
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    desc.Alignment = 0;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    ThrowIfFailed(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&volume)),
-                  "Create 2D image volume");
+    desc.Width = std::max<u64>(1, image_desc.Width >> bias);
+    desc.Height = std::max(1U, image_desc.Height >> bias);
+    desc.MipLevels = static_cast<u16>(image_desc.MipLevels - bias);
+    // The runtime's own rules decide (size, format, block alignment): depth families such as
+    // R24G8 have no 3D layout, and an image too big even at its last level has none either.
+    if (runtime->device.Get()->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes == UINT64_MAX) {
+        volume_unsupported = true;
+        LOG_WARNING(Render,
+                    "D3D12: 2D image {} (format {} {}x{} levels {}) @{:x} has no 3D layout; "
+                    "shaders sampling it as 3D read zero",
+                    info.format, static_cast<u32>(image_desc.Format), image_desc.Width,
+                    image_desc.Height, image_desc.MipLevels, gpu_addr);
+        return nullptr;
+    }
+    volume = CreateCopyTexture(runtime->device.Get(), desc, "Create 2D image volume");
     CheckRemovedAfter(runtime->device.Get(), [&] {
         return fmt::format("creating the volume of 2D image {} (format {} {}x{} levels {})",
                            info.format, static_cast<u32>(desc.Format), desc.Width, desc.Height,
                            desc.MipLevels);
     });
+    volume_level_bias = bias;
     volume_state = D3D12_RESOURCE_STATE_COMMON;
     volume_version = 0;
-    LOG_INFO(Render, "D3D12: 2D image {} {}x{} @{:x} read as 3D through a one-slice copy",
-             info.format, desc.Width, desc.Height, gpu_addr);
+    LOG_INFO(Render, "D3D12: 2D image {} {}x{} @{:x} read as 3D through a one-slice copy{}",
+             info.format, image_desc.Width, image_desc.Height, gpu_addr,
+             bias ? fmt::format(" from level {}", bias) : std::string{});
     return volume.Get();
 }
 
@@ -1274,7 +1449,7 @@ void Image::RefreshVolume() {
     if (volume_state != D3D12_RESOURCE_STATE_COPY_DEST) {
         TransitionBuffer(commands, volume.Get(), volume_state, D3D12_RESOURCE_STATE_COPY_DEST);
     }
-    CopyThroughBuffer(resource.Get(), volume.Get());
+    CopyThroughBuffer(resource.Get(), volume.Get(), volume_level_bias);
     volume_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     TransitionBuffer(commands, volume.Get(), D3D12_RESOURCE_STATE_COPY_DEST, volume_state);
@@ -1291,11 +1466,7 @@ ID3D12Resource* Image::Cube() {
         return nullptr;
     }
     desc.DepthOrArraySize = 6;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    ThrowIfFailed(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&cube)),
-                  "Create 2D image cube");
+    cube = CreateCopyTexture(runtime->device.Get(), desc, "Create 2D image cube");
     CheckRemovedAfter(runtime->device.Get(), [&] {
         return fmt::format("creating the cube of 2D image {} (format {} {}x{} levels {})",
                            info.format, static_cast<u32>(desc.Format), desc.Width, desc.Height,
@@ -1337,10 +1508,12 @@ void Image::RefreshCube() {
 }
 
 ID3D12Resource* Image::Reinterpreted(DXGI_FORMAT family) {
-    if (reinterpreted) {
-        return reinterpreted->GetDesc().Format == family ? reinterpreted.Get() : nullptr;
+    for (size_t index = 0; index < reinterpreted_sync.Count(); ++index) {
+        if (reinterpreted_families[index] == family) {
+            return reinterpreted[index].Get();
+        }
     }
-    if (!resource) {
+    if (!resource || reinterpreted_sync.Full()) {
         return nullptr;
     }
     D3D12_RESOURCE_DESC desc = resource->GetDesc();
@@ -1350,88 +1523,118 @@ ID3D12Resource* Image::Reinterpreted(DXGI_FORMAT family) {
     desc.Format = family;
     desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> copy;
     ThrowIfFailed(runtime->device.Get()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&reinterpreted)),
+                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copy)),
                   "Create reinterpreted image");
     CheckRemovedAfter(runtime->device.Get(), [&] {
         return fmt::format("creating the DXGI {} copy of image {}", static_cast<u32>(family),
                            info.format);
     });
-    reinterpreted_state = D3D12_RESOURCE_STATE_COMMON;
-    reinterpreted_version = 0;
-    reinterpreted_ahead = false;
-    LOG_INFO(Render, "D3D12: image {} {}x{} @{:x} viewed as DXGI {} through a copy", info.format,
-             desc.Width, desc.Height, gpu_addr, static_cast<u32>(family));
-    return reinterpreted.Get();
+    const size_t index = reinterpreted_sync.Add();
+    reinterpreted[index] = std::move(copy);
+    reinterpreted_families[index] = family;
+    reinterpreted_states[index] = D3D12_RESOURCE_STATE_COMMON;
+    LOG_INFO(Render, "D3D12: image {} {}x{} @{:x} viewed as DXGI {} through copy {}",
+             info.format, desc.Width, desc.Height, gpu_addr, static_cast<u32>(family), index);
+    return reinterpreted[index].Get();
 }
 
-void Image::RefreshReinterpreted() {
-    if (!reinterpreted || reinterpreted_ahead || reinterpreted_version == write_version ||
-        !CanTransfer()) {
+ID3D12Resource* Image::ReinterpretedSnapshot(ID3D12Resource* copy) const noexcept {
+    const size_t index = ReinterpretedIndex(copy);
+    return index < reinterpreted_sync.Count() ? reinterpreted_snapshots[index].Get() : nullptr;
+}
+
+size_t Image::ReinterpretedIndex(const ID3D12Resource* copy) const noexcept {
+    size_t index = 0;
+    while (index < reinterpreted_sync.Count() && (!copy || reinterpreted[index].Get() != copy)) {
+        ++index;
+    }
+    return index;
+}
+
+void Image::RefreshReinterpreted(size_t index) {
+    if (reinterpreted_sync.WriteBackBefore(index)) {
+        // Another copy's draws reach this one through the image.
+        WriteBackReinterpreted();
+    }
+    if (!reinterpreted_sync.Stale(index, write_version) || !CanTransfer()) {
         return;
     }
     Transition(D3D12_RESOURCE_STATE_COPY_SOURCE);
-    TransitionReinterpreted(D3D12_RESOURCE_STATE_COPY_DEST);
-    CopyThroughBuffer(resource.Get(), reinterpreted.Get());
-    reinterpreted_version = write_version;
+    TransitionReinterpreted(index, D3D12_RESOURCE_STATE_COPY_DEST);
+    CopyThroughBuffer(resource.Get(), reinterpreted[index].Get());
+    reinterpreted_sync.Refreshed(index, write_version);
 }
 
 void Image::WriteBackReinterpreted() {
-    // Cleared first: the Transition below comes back here otherwise.
-    reinterpreted_ahead = false;
-    TransitionReinterpreted(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // Taken first: the Transition below comes back here otherwise.
+    const std::optional<size_t> index = reinterpreted_sync.TakeAhead();
+    if (!index) {
+        return;
+    }
+    TransitionReinterpreted(*index, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Transition(D3D12_RESOURCE_STATE_COPY_DEST);
-    CopyThroughBuffer(reinterpreted.Get(), resource.Get());
-    reinterpreted_version = write_version;
+    CopyThroughBuffer(reinterpreted[*index].Get(), resource.Get());
+    // The image's new version: this copy matches it, every other copy is stale.
+    reinterpreted_sync.Refreshed(*index, write_version);
 }
 
-void Image::ReadReinterpreted() {
-    if (!reinterpreted) {
+void Image::ReadReinterpreted(ID3D12Resource* copy) {
+    const size_t index = ReinterpretedIndex(copy);
+    if (index == reinterpreted_sync.Count()) {
         return;
     }
-    RefreshReinterpreted();
-    TransitionReinterpreted(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    RefreshReinterpreted(index);
+    TransitionReinterpreted(index, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
-void Image::RenderToReinterpreted() {
-    if (!reinterpreted) {
+void Image::RenderToReinterpreted(ID3D12Resource* copy) {
+    const size_t index = ReinterpretedIndex(copy);
+    if (index == reinterpreted_sync.Count()) {
         return;
     }
-    RefreshReinterpreted();
-    TransitionReinterpreted(D3D12_RESOURCE_STATE_RENDER_TARGET);
-    reinterpreted_ahead = true;
+    RefreshReinterpreted(index);
+    TransitionReinterpreted(index, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    reinterpreted_sync.Rendered(index);
 }
 
-void Image::TransitionReinterpreted(D3D12_RESOURCE_STATES next) {
-    if (reinterpreted_state != next) {
-        TransitionBuffer(runtime->scheduler.CommandList(), reinterpreted.Get(),
-                         reinterpreted_state, next);
-        reinterpreted_state = next;
+void Image::TransitionReinterpreted(size_t index, D3D12_RESOURCE_STATES next) {
+    D3D12_RESOURCE_STATES& current = reinterpreted_states[index];
+    if (current != next) {
+        TransitionBuffer(runtime->scheduler.CommandList(), reinterpreted[index].Get(), current,
+                         next);
+        current = next;
     }
 }
 
-void Image::CopyThroughBuffer(ID3D12Resource* src, ID3D12Resource* dst) {
+void Image::CopyThroughBuffer(ID3D12Resource* src, ID3D12Resource* dst, u32 src_first_level) {
     // Same texel size, so both resources share the buffer layout: each subresource goes to its
     // footprint in the source's format and comes back in the destination's. The caller has put
-    // src in COPY_SOURCE and dst in COPY_DEST.
+    // src in COPY_SOURCE and dst in COPY_DEST. dst subresource i is src subresource
+    // i + src_first_level, so dst sets the count (a volume holds only the levels that fit).
     const D3D12_RESOURCE_DESC src_desc = src->GetDesc();
-    const DXGI_FORMAT dst_format = dst->GetDesc().Format;
+    const D3D12_RESOURCE_DESC dst_desc = dst->GetDesc();
+    const DXGI_FORMAT dst_format = dst_desc.Format;
     const u32 count =
-        src_desc.MipLevels * (src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        dst_desc.MipLevels * (dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
                                   ? 1U
-                                  : src_desc.DepthOrArraySize);
+                                  : dst_desc.DepthOrArraySize);
+    ASSERT(src_first_level == 0 || (src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+                                    src_desc.DepthOrArraySize == 1));
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
     u64 total_bytes = 0;
-    runtime->device.Get()->GetCopyableFootprints(&src_desc, 0, count, 0, footprints.data(),
-                                                 nullptr, nullptr, &total_bytes);
+    runtime->device.Get()->GetCopyableFootprints(&src_desc, src_first_level, count, 0,
+                                                 footprints.data(), nullptr, nullptr,
+                                                 &total_bytes);
     ComPtr<ID3D12Resource> transfer =
         runtime->transfer_buffers.Acquire(total_bytes, false, "reinterpret");
     auto* const commands = runtime->scheduler.CommandList();
     for (u32 subresource = 0; subresource < count; ++subresource) {
         const D3D12_TEXTURE_COPY_LOCATION from{
             .pResource = src, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            .SubresourceIndex = subresource};
+            .SubresourceIndex = subresource + src_first_level};
         const D3D12_TEXTURE_COPY_LOCATION to{.pResource = transfer.Get(),
                                              .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                              .PlacedFootprint = footprints[subresource]};

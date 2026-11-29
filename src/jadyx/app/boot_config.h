@@ -59,6 +59,18 @@ struct BootConfig {
     /// JIT code memory mapped twice, executable and writable, so no page changes protection per
     /// compiled block ("jit_dual_map=0" keeps paged W^X). Used only where the runtime passes a probe.
     bool jit_dual_map{true};
+    /// One A64 code cache for all the cores of a process ("jit_shared_cache=1"): a block compiled
+    /// on one core runs on every core instead of each compiling its own copy. Needs jit_dual_map;
+    /// without it the cores keep private caches.
+    bool jit_shared_cache{false};
+    /// JIT code chunks locked in the working set through their write view ("jit_lock_code=0"
+    /// leaves them pageable): short of memory the console trimmed a page code was being written
+    /// to, and the write faulted.
+    bool jit_lock_code{true};
+    /// Locked chunks also locked through their executable view ("jit_lock_exec=0" leaves it to
+    /// be mapped on first run): a first run of code in a page made another core's store into the
+    /// same page fault on the console.
+    bool jit_lock_exec{true};
     /// Texture memory past which clean textures unused for a while are evicted even with headroom
     /// left ("texture_cap_mib=", 0 turns it off). They decode again from guest memory when used.
     /// At 1024 a heavy world entry kept 830 MiB of textures through its load and ran out of memory;
@@ -94,6 +106,13 @@ struct BootConfig {
     /// Workers that build the disk cache on the loading screen, 1-12 ("pso_boot_workers="); 0
     /// keeps the default of one per logical CPU.
     u32 pso_boot_workers{};
+    /// Build priority levels (D3D12::SetPipelineBuildPriority): 0 below normal ... 4 time
+    /// critical. Base of every build ("pso_priority=", default 0); a build some thread waits for
+    /// ("pso_boost=", default 0, off).
+    u32 pso_priority{0};
+    u32 pso_boost{0};
+    /// A thread blocked on a pipeline lends its CPUs to the build ("pso_lend=0" turns it off).
+    bool pso_lend{true};
     /// The driver's compiled PSOs kept on disk and handed back to it ("pso_blobs=1"); off by
     /// default, as the console's driver may not take them.
     bool pso_blobs{};
@@ -123,9 +142,6 @@ struct BootConfig {
     /// Build dormant PSOs in the background while memory is plentiful ("pso_prewarm=0" leaves
     /// them to their first draw).
     bool pso_prewarm{true};
-    /// Transform feedback through vertex shader storage writes instead of stream output
-    /// ("xfb=storage"): the fallback, for A/B comparison.
-    bool xfb_storage{};
     /// Indirect draw macros read GPU-written arguments back on the CPU ("indirect_macro_cpu=1"):
     /// A/B against drawing from the GPU-side arguments.
     bool indirect_macro_cpu{};
@@ -159,6 +175,36 @@ struct BootConfig {
     /// Controller bottleneck capture ("hunt=1"): LocalState/jadyx/log/jadyx_hunt.txt, read by
     /// tools/xbox/hunt-report.py. Shown only in diagnostic packages (package-appx.ps1 -Hunt).
     bool hunt_menu{};
+    /// Geometry glitch hunt page in the in-game menu ("glitch_hunt_menu=1"): a capture of what
+    /// every draw read, for tools/xbox/glitch-report.py, and live A/B renderer switches.
+    bool glitch_hunt_menu{};
+    /// Frames one glitch capture takes ("glitch_frames=N", 1-240; 0 = 20).
+    u32 glitch_frames{};
+    /// Geometry hunt ("geo_hunt=1"): re-hashes clean buffer pages at bind time and logs the
+    /// guest writes the tracker missed (LocalState/jadyx/log/geometry). "geo_hunt_check_kb=N" /
+    /// "geo_hunt_upload_kb=N" set the per-frame budgets (0 = 4096 / 32768).
+    bool geo_hunt{};
+    /// "pso_menu=1": the quick menu row that changes pso_boost at run time.
+    bool pso_menu{};
+    /// Out-of-range index check and fix (on by default): "geo_oob=0" turns both off,
+    /// "geo_oob_fix=0" keeps the check and its log but draws the triangles as they are.
+    bool geo_oob{true};
+    bool geo_oob_fix{true};
+    u32 geo_hunt_check_kb{};
+    u32 geo_hunt_upload_kb{};
+    /// On by default ("precise_writes=0" or the glitch hunt page turns it off): CPU writes into a
+    /// GPU-written page but over none of its GPU bytes apply at once instead of being gathered.
+    bool precise_writes{true};
+    /// Guest shuffles read their source lanes through indices the wave agrees on (on unless
+    /// "shuffle_wave_uniform=0"): the Series driver reads the first lane's source on every lane.
+    bool shuffle_wave_uniform{true};
+    /// Per-pixel texture picks from handle arrays sample a pool through a remap table (on unless
+    /// "texture_remap=0").
+    bool texture_remap{true};
+    /// Decode block-compressed 3D textures to plain texels on the CPU, as SetBcArrayDecode does
+    /// for 2D arrays: 2 all of them ("bc_3d=decode"), 1 only BC6H ("bc_3d=hdr"), 0 none
+    /// ("bc_3d=native", the default while it is measured).
+    u8 bc_3d_mode{};
     /// Fine per-draw D3D12 CPU timers ("gpu_profile=1"). Off because clock reads are measurable.
     bool gpu_profile{};
     /// Writes every translated guest shader to the dump folder ("dump_guest_shaders=1").
@@ -167,6 +213,7 @@ struct BootConfig {
     bool full_gpu_capture_self_test{};
     /// Render targets are read back only after each operation ("gpu_capture_targets=after").
     bool full_gpu_capture_targets_after{};
+    std::vector<u64> full_gpu_capture_ps; // gpu_capture_ps=: only these pixel shaders, in full
     /// Logs CPU buffer writes lost to GPU-written ranges ("buffer_write_origins=1").
     bool buffer_write_origins{};
     /// Per-core JIT elapsed time and slow callback counts ("cpu_profile=1"). Diagnostic only.
@@ -280,6 +327,8 @@ struct BootConfig {
     std::optional<u32> guest_clock_percent;
     /// "exact_gpu_reads=0|1", over the game's own setting (VideoCore::SetExactGpuReads).
     std::optional<bool> exact_gpu_reads;
+    /// "semaphore_order=supersede|strict" (VideoCore::SemaphoreOrder); supersede by default.
+    bool semaphore_order_strict{};
     /// "swap_interval_hold=0|1|check".
     VideoCore::FramePipeline::Mode swap_interval_hold{VideoCore::FramePipeline::Mode::Off};
     /// "pso_budget=0|1|check" (D3D12::SetPsoBudget).
@@ -320,6 +369,15 @@ struct BootConfig {
     /// rest the second ones, "cpu_pin=map:name=core.logical,..." or "cpu_pin=topology" each
     /// named thread where the map says, the default); off leaves them to the scheduler.
     Common::Windows::CpuPin cpu_pin{Common::Windows::CpuPin::Map};
+    /// A cpu_pin key in boot.cfg: it wins over the fixed core map setting.
+    bool cpu_pin_from_boot_cfg{};
+    /// Settings > Graphics "Fixed core map" (the game's own over the global one): the topology
+    /// map instead of the default, which pins only the GPU thread.
+    bool fixed_core_map{};
+    /// VideoCore::FastPaths, from Settings > Graphics and the game's own Graphics.
+    bool gpu_fast_paths{true};
+    /// VideoCommon::CpuWriteQueue::SetAllWrites, from Settings > Graphics and the game's own Graphics.
+    bool cpu_write_all{true};
     bool cpu_probe{}; ///< Measures the app's logical processors before the guest (cpu_probe.h).
     bool timer_profile{}; ///< HostTiming waits only; opt-in, separate from draw profiling.
     /// File name of a game in LocalState\games to boot instead of boot.nro (package-appx.ps1 -Game).
@@ -336,6 +394,7 @@ struct BootConfig {
     /// Presented frames the trace spans from traced_frame on (boot.cfg "trace_frames=").
     u32 traced_frames{1};
     s32 material_probe_x{-1}, material_probe_y{-1};
+    u32 material_capture_frames{2}; // gpu_capture_frames=: new guest frames per menu capture
     u32 material_capture_frame{}; // Opt-in deterministic homebrew diagnostic gate; zero in Series package.
     bool material_gpu_probe{};
     std::array<u64, 2> material_snapshot_ps{};
@@ -346,11 +405,12 @@ struct BootConfig {
     /// default since 0.2.59) performs both decode and BC3 encode on the GPU; "bc3" keeps the CPU
     /// reference path and "cpu" expands every image to RGBA8.
     enum class Astc { Bc3, Gpu, GpuRgba, Cpu } astc{Astc::Gpu};
-    /// ASTC 2D arrays as BC3 too ("astc_arrays=bc3", the default) or RGBA8 ("astc_arrays=rgba").
-    /// RGBA8 is four times the memory: one array of 121 layers took 650 MiB and closed a game at
-    /// the 5 GiB limit. BC arrays read some layers wrong on the Series (0.2.44), seen with BC4
-    /// arrays uploaded by copy; "rgba" stays as the way back if ASTC arrays show it too.
-    bool astc_arrays_rgba{};
+    /// ASTC 2D arrays: 0 "astc_arrays=auto" (the default) keeps them BC and probes each new one,
+    /// the shapes whose layers the Series reads from the wrong place (0.2.44, 0.4.0.13) become
+    /// RGBA8; 1 "astc_arrays=rgba" makes all RGBA8 (four times the memory: one array of 121
+    /// layers took 650 MiB and closed a game at the 5 GiB limit); 2 "astc_arrays=bc3" all BC,
+    /// unprobed. Same values as VideoCommon::AstcArrayMode.
+    int astc_arrays{};
     /// ASTC without alpha as BC1, half of BC3 ("astc_opaque=bc1", the default), or as BC3 like
     /// the rest ("astc_opaque=bc3").
     bool astc_opaque_bc3{};
@@ -398,6 +458,9 @@ struct BootConfig {
     u32 guest_swap_fill_pages{4};
     bool guest_swap_prefetch{true};
     bool guest_swap_pause_fill{true};
+    /// With the pause, the host threads that reach guest memory are paused too
+    /// (guest_swap_pause_hosts=0: the guest threads only).
+    bool guest_swap_pause_hosts{true};
     /// One owner for the free memory (jadyx/app/memory_coordinator.h, "memory_coordinator=0" turns
     /// it off): when Permafrost evicts what the guest reads straight back, the textures and the
     /// trims give way first and only then Permafrost's marks come down, never below

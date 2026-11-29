@@ -18,8 +18,10 @@
 #include "common/atomic_ops.h"
 #include "common/common_types.h"
 #include "common/heap_tracker.h"
+#include "common/log_throttle.h"
 #include "common/logging.h"
 #include "common/page_table.h"
+#include "common/page_run.h"
 #include "common/permafrost.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -41,6 +43,8 @@
 #include "video_core/rasterizer_download_area.h"
 
 namespace Core::Memory {
+
+thread_local u64 g_unmapped_access{};
 
 static inline bool AddressSpaceContains(const Common::PageTable& table, const Common::ProcessAddress addr, const std::size_t size) {
     const Common::ProcessAddress max_addr = 1ULL << table.GetAddressSpaceBits();
@@ -290,7 +294,10 @@ struct Memory::Impl {
     bool ReadBlockImpl(const Common::ProcessAddress addr, void* buffer, const std::size_t size, bool unsafe) {
         return WalkBlock(addr, size,
         [addr, size, &buffer](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
-            LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {}){}", GetInteger(current_vaddr), GetInteger(addr), size, Common::LogThrottle::Note(n));
+            }
             std::memset(reinterpret_cast<u8*>(buffer) + offset, 0, copy_amount);
         },
         [&](const std::size_t offset, const std::size_t copy_amount, const u8* const ptr) {
@@ -304,17 +311,37 @@ struct Memory::Impl {
         });
     }
 
+    /// True when [addr, addr + size) is one host-contiguous run of directly addressable pages.
+    [[nodiscard]] bool IsHostSpan(VAddr addr, const std::size_t size) const noexcept {
+        // AARCH64 masks the upper 16 bit of all memory accesses
+        addr &= 0xffffffffffffULL;
+        const std::size_t length = size == 0 ? 1 : size;
+        if (!AddressSpaceContains(*current_page_table, addr, length)) {
+            return false;
+        }
+        return Common::IsHostContiguousRun(
+            current_page_table->entries, addr >> YUZU_PAGEBITS,
+            (addr + length - 1) >> YUZU_PAGEBITS, [](const auto& raw) {
+                const auto type = static_cast<Common::PageType>(raw.type);
+                return type == Common::PageType::Memory ||
+                       type == Common::PageType::RasterizerCachedMemory;
+            });
+    }
+
     [[nodiscard]] inline const u8* GetSpan(const VAddr addr, const std::size_t size) const noexcept {
-        return (current_page_table->entries[addr >> YUZU_PAGEBITS].Block() == current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].Block()) ? GetPointerSilent(addr) : nullptr;
+        return IsHostSpan(addr, size) ? GetPointerSilent(addr) : nullptr;
     }
     [[nodiscard]] inline u8* GetSpan(const VAddr addr, const std::size_t size) noexcept {
-        return (current_page_table->entries[addr >> YUZU_PAGEBITS].Block() == current_page_table->entries[(addr + size) >> YUZU_PAGEBITS].Block()) ? GetPointerSilent(addr) : nullptr;
+        return IsHostSpan(addr, size) ? GetPointerSilent(addr) : nullptr;
     }
 
     bool WriteBlockImpl(const Common::ProcessAddress addr, const void* buffer, const std::size_t size, bool unsafe) {
         return WalkBlock(addr, size,
         [addr, size](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
-            LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {}){}", GetInteger(current_vaddr), GetInteger(addr), size, Common::LogThrottle::Note(n));
+            }
         },
         [&](const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
             std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
@@ -330,7 +357,10 @@ struct Memory::Impl {
     bool ZeroBlock(const Common::ProcessAddress addr, const std::size_t size) {
         return WalkBlock(addr, size,
         [addr, size](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
-            LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {}){}", GetInteger(current_vaddr), GetInteger(addr), size, Common::LogThrottle::Note(n));
+            }
         },
         [=](const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
             std::memset(ptr, 0, copy_amount);
@@ -344,7 +374,10 @@ struct Memory::Impl {
     bool CopyBlock(Common::ProcessAddress dest_addr, Common::ProcessAddress src_addr, const std::size_t size) {
         return WalkBlock(dest_addr, size,
         [&](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
-            LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(src_addr), size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {}){}", GetInteger(current_vaddr), GetInteger(src_addr), size, Common::LogThrottle::Note(n));
+            }
             ZeroBlock(dest_addr + offset, copy_amount);
         },
         [&](const std::size_t offset, const std::size_t copy_amount, const u8* const ptr) {
@@ -617,9 +650,6 @@ struct Memory::Impl {
             }
             page_table.entries.ZeroRegion(base, end);
         } else {
-            auto current_block = block_count.fetch_add(1, std::memory_order_relaxed);
-            ASSERT(current_block != 65535);
-
             page_table.entries.CommitRegion(base, end);
             page_table.jit_entries.CommitRegion(base, end);
             CommitJitRead(page_table, base, end);
@@ -627,7 +657,8 @@ struct Memory::Impl {
                 auto host_ptr = reinterpret_cast<u64>(system.DeviceMemory().GetPointer<u8>(target)) - (base << YUZU_PAGEBITS);;
                 auto& entry = page_table.entries.GetUnchecked(base);
 
-                entry.Store(false, type, current_block, host_ptr);
+                // The block id is unused: GetSpan proves contiguity from the stored host pointers.
+                entry.Store(false, type, 0, host_ptr);
                 page_table.jit_entries.GetUnchecked(base).Store(
                     type == Common::PageType::Memory ? host_ptr : 0);
                 StoreJitRead(page_table, base, type == Common::PageType::Memory ? host_ptr : 0);
@@ -710,9 +741,15 @@ struct Memory::Impl {
     inline T Read(Common::ProcessAddress vaddr) noexcept requires(std::is_trivially_copyable_v<T>) {
         const u64 addr = GetInteger(vaddr);
         if (auto const ptr = GetPointerImpl(addr, [addr]() {
-            LOG_ERROR(HW_Memory, "Unmapped Read{} @ {:#016x}", sizeof(T) * 8, addr);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped Read{} @ {:#016x}{}", sizeof(T) * 8, addr,
+                          Common::LogThrottle::Note(n));
+            }
             if (addr < 0x10000) {
                 ReportNullRead(addr);
+            } else {
+                g_unmapped_access = addr;
             }
         }, [&](u8* host_ptr) {
             HandleRasterizerDownload(addr, sizeof(T), host_ptr);
@@ -734,7 +771,14 @@ struct Memory::Impl {
     inline void Write(Common::ProcessAddress vaddr, const T data) noexcept requires(std::is_trivially_copyable_v<T>) {
         const u64 addr = GetInteger(vaddr);
         if (auto const ptr = GetPointerImpl(addr, [addr, data]() {
-            LOG_ERROR(HW_Memory, "Unmapped Write{} @ {:#016x} = {:#016x}", sizeof(T) * 8, addr, u64(data));
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory, "Unmapped Write{} @ {:#016x} = {:#016x}{}", sizeof(T) * 8, addr,
+                          u64(data), Common::LogThrottle::Note(n));
+            }
+            if (addr >= 0x10000) {
+                g_unmapped_access = addr;
+            }
         }, [&](u8* host_ptr) { HandleRasterizerWrite(addr, sizeof(T), host_ptr); }); ptr) [[likely]]
             std::memcpy(ptr, &data, sizeof(T));
     }
@@ -838,7 +882,9 @@ struct Memory::Impl {
                 const bool deferrable = defer != Mode::Off && address != 0 && size != 0 &&
                                         VideoCommon::GpuWrittenPages::Enabled() &&
                                         !VideoCommon::GpuWrittenPages::AnyMarked(address, size);
-                if (deferrable && defer == Mode::On) {
+                const bool queued = defer == Mode::On && address != 0 && size != 0 &&
+                                    (deferrable || VideoCommon::CpuWriteQueue::AllWrites());
+                if (queued) {
                     if (VideoCommon::CpuWriteQueue::Push(core, address, size)) {
                         VideoCore::Perf::Add(VideoCore::Perf::Counter::CpuWritesDeferred, 1);
                         return;
@@ -904,7 +950,6 @@ struct Memory::Impl {
 #else
     Common::HostMemory* host_buffer{};
 #endif
-    std::atomic<u16> block_count = 0;
 };
 
 Memory::Memory(Core::System& system_) : system{system_} {
@@ -948,8 +993,20 @@ bool Memory::IsValidVirtualAddress(const Common::ProcessAddress vaddr) const {
            type == Common::PageType::DebugMemory;
 }
 
+bool Memory::IsRasterizerCachedPage(const Common::ProcessAddress vaddr) const {
+    const auto& page_table = *impl->current_page_table;
+    const size_t page = vaddr >> YUZU_PAGEBITS;
+    if (page >= page_table.entries.size()) {
+        return false;
+    }
+    return page_table.entries[page].Type() == Common::PageType::RasterizerCachedMemory;
+}
+
 bool Memory::IsValidVirtualAddressRange(Common::ProcessAddress base, u64 size) const {
     Common::ProcessAddress end = base + size;
+    if (GetInteger(end) < GetInteger(base)) {
+        return false; // the range wraps past the top of the address space
+    }
     Common::ProcessAddress page = Common::AlignDown(GetInteger(base), YUZU_PAGESIZE);
 
     for (; page < end; page += YUZU_PAGESIZE) {

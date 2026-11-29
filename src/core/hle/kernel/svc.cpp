@@ -7,12 +7,16 @@
 // DO NOT MODIFY IT MANUALLY
 
 #include <type_traits>
+#include <atomic>
+#include <chrono>
 
+#include "common/host_stalls.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
+#include "core/hle/kernel/svc_results.h"
 
 namespace Kernel::Svc {
 
@@ -2497,7 +2501,57 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
     default: UNREACHABLE_MSG("Unhandled SVC {:#x}!", imm);
     }
 }
+namespace {
+enum class CallKind { Work, Request, Wait };
+
+/// For the hitch report: a call whose job is to wait says nothing about the emulator, a
+/// request to a service takes as long as the service does, and the rest is kernel work.
+CallKind KindOfCall(u32 imm) {
+    switch (static_cast<SvcId>(imm)) {
+    case SvcId::SendSyncRequestLight:
+    case SvcId::SendSyncRequest:
+    case SvcId::SendSyncRequestWithUserBuffer:
+    case SvcId::SendAsyncRequestWithUserBuffer:
+        return CallKind::Request;
+    case SvcId::ExitProcess:
+    case SvcId::ExitThread:
+    case SvcId::SleepThread:
+    case SvcId::WaitSynchronization:
+    case SvcId::ArbitrateLock:
+    case SvcId::WaitProcessWideKeyAtomic:
+    case SvcId::Break:
+    case SvcId::WaitForAddress:
+    case SvcId::ReplyAndReceiveLight:
+    case SvcId::ReplyAndReceive:
+    case SvcId::ReplyAndReceiveWithUserBuffer:
+        return CallKind::Wait;
+    default:
+        return CallKind::Work;
+    }
+}
+} // Anonymous namespace
+
+namespace {
+/// Online code that aborts with 2001-0114 gives no hint of which call failed. Every SVC that
+/// returns InvalidHandle is logged once (up to a cap) with its inputs and the caller's pc/lr.
+std::atomic<u32> invalid_handle_reports{0};
+constexpr u32 MaxInvalidHandleReports = 200;
+
+void ReportInvalidHandle(KernelCore& kernel, u32 imm,
+                         const std::array<uint64_t, 8>& in, u64 pc, u64 lr) {
+    if (invalid_handle_reports.fetch_add(1, std::memory_order_relaxed) >= MaxInvalidHandleReports)
+        return;
+    const KThread& thread = GetCurrentThread(kernel);
+    LOG_WARNING(Kernel_SVC,
+                "svc {:#x} returned InvalidHandle: thread {:#x} pc={:#x} lr={:#x} "
+                "x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x}",
+                imm, thread.GetThreadId(), pc, lr, in[0], in[1], in[2], in[3], in[4]);
+}
+} // Anonymous namespace
+
 void Call(Core::System& system, u32 imm) {
+    const CallKind call_kind = KindOfCall(imm);
+    const auto call_start = std::chrono::steady_clock::now();
     auto& kernel = system.Kernel();
     auto& process = GetCurrentProcess(kernel);
     auto& stack_parameters = GetCurrentThread(kernel).GetStackParameters();
@@ -2511,14 +2565,31 @@ void Call(Core::System& system, u32 imm) {
     LOG_TRACE(Kernel_SVC, "{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x} [5]={:#x} [6]={:#x}",
         imm, GetArg64(args, 0), GetArg64(args, 1), GetArg64(args, 2),
         GetArg64(args, 3), GetArg64(args, 4), GetArg64(args, 5), GetArg64(args, 6));
+    const std::array<uint64_t, 8> in_args = args;
     if (process.Is64Bit()) {
         Call64(system, imm, args);
     } else {
         Call32(system, imm, args);
     }
     //kernel.ExitSVCProfile();
+    if (static_cast<u32>(args[0]) == ResultInvalidHandle.raw) {
+        // Only on failure: the thread's registers are back on the core it returns on.
+        ThreadContext ctx{};
+        if (auto* arm = process.GetArmInterface(kernel.CurrentPhysicalCoreIndex())) {
+            arm->GetContext(ctx);
+        }
+        ReportInvalidHandle(kernel, imm, in_args, ctx.pc, ctx.lr);
+    }
     kernel.CurrentPhysicalCore().LoadSvcArguments(process, args);
     GetCurrentThread(kernel).GetStackParameters().is_calling_svc = false;
+    if (call_kind != CallKind::Wait) {
+        Common::HostStalls::RecordGuestCall(
+            imm,
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - call_start)
+                                 .count()),
+            call_kind == CallKind::Request);
+    }
 }
 
 } // namespace Kernel::Svc

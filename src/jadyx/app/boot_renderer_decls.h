@@ -21,10 +21,14 @@ void SetTracedFrame(u32 frame, u32 count);
 void TraceNextFrames(u32 count);
 void TraceNextMaterialFrame(u64 pixel_shader = 0);
 void HuntNextFrames(u32 frames = 8);     // diagnostics/d3d12_draw_hunt.h
+void HuntGlitchesNextFrames(u32 frames = 0); // diagnostics/d3d12_glitch_hunt.h
+void SetGlitchFrames(u32 frames);            // diagnostics/d3d12_glitch_hunt.h
+void SetIndirectOnCpu(bool enabled);         // d3d12_rasterizer.h
 void HuntOnCompute(u64 hash);            // diagnostics/d3d12_draw_hunt.h
 void SetComputeInputsShader(u64 hash);   // diagnostics/d3d12_compute_inputs.h
 void SetMaterialProbe(s32 x, s32 y);
 void SetMaterialCaptureFrame(u32 frame);
+void SetMaterialCaptureFrames(u32 frames);
 void SetMaterialSnapshotShaders(u64 first, u64 second);
 void SetMaterialSnapshotVertexCounts(u32 first, u32 second);
 void SetDumpedShader(u64 unique_hash);
@@ -38,6 +42,7 @@ void ShowLoadProgress(VideoCore::RendererBase& renderer, size_t done, size_t tot
 void ShowCpuLoadProgress(VideoCore::RendererBase& renderer, size_t done, size_t total);
 void RemoveDeviceForProbe(VideoCore::RendererBase& renderer);
 void SetBcArrayDecode(bool enabled); // d3d12_texture_cache.h
+void SetBc3dDecode(u8 mode); // d3d12_texture_cache.h
 void SetAstcGpuDecode(bool enabled); // d3d12_texture_cache.h
 void SetBcGpuDecode(bool enabled); // d3d12_texture_cache.h
 void SetNotZeroedHeaps(bool enabled); // d3d12_resource_utils.h
@@ -48,6 +53,8 @@ void SetTextureMemoryLine(u64 bytes); // d3d12_texture_cache.h
 void SetTextureYield(bool yield); // d3d12_texture_cache.h
 void GetTextureMemoryUse(u64& heap_bytes, u64& cap); // d3d12_texture_cache.h
 void SetHeapCompaction(u64 bytes_per_frame); // d3d12_texture_cache.h
+void SetArrayOwnMemory(bool enabled); // d3d12_texture_cache.h
+void SetArrayRewrite(bool enabled); // d3d12_texture_cache.h
 void SetSmallTextureAlignment(bool enabled); // d3d12_resource_allocator.h
 void SetSpareHeaps(bool enabled); // d3d12_resource_allocator.h
 void SetPsoBlobs(bool enabled); // d3d12_pso_blob_cache.h
@@ -81,7 +88,9 @@ void SetMemoryImportProbe(bool enabled);     // d3d12_memory_import_probe.h
 void SetPipelineEviction(bool enabled);      // d3d12_pipeline_cache.h
 void SetPipelinePrewarm(bool enabled);       // d3d12_pipeline_cache.h
 void SetComputeWorkgroupSplit(u32 factor);   // d3d12_pipeline_cache.h
-void SetTransformFeedbackStorage(bool enabled); // d3d12_pipeline_cache.h
+void SetShuffleWaveUniform(bool enabled);    // d3d12_pipeline_cache.h
+void SetTextureRemap(bool enabled);          // d3d12_pipeline_cache.h
+void SetWaveSelfTest(bool enabled);          // diagnostics/d3d12_wave_selftest.h
 void SetDescriptorRemovalChecks(bool enabled); // d3d12_device.h
 void SetUniformUploadCopy(bool enabled);
 void SetUniformReuse(bool enabled);
@@ -110,7 +119,10 @@ void SetXAudio2ProfileEnabled(bool enabled) noexcept; // audio_core/sink/xaudio2
 }
 
 namespace VideoCommon {
-void SetAstcArrayRecompression(bool enabled) noexcept; // texture_cache/util.h
+enum class AstcArrayMode : int;                          // texture_cache/util.h
+void SetAstcArrayMode(AstcArrayMode mode) noexcept;     // texture_cache/util.h
+void SetAstcArrayRgbaCap(u64 bytes) noexcept;           // texture_cache/util.h
+void RequestAstcArrayRgbaCap(u64 bytes) noexcept;       // texture_cache/util.h
 void SetOpaqueAstcToBc1(bool enabled) noexcept;        // texture_cache/util.h
 void SetMipRenderTargets(bool enabled) noexcept;       // texture_cache/texture_cache_base.h
 void SetRenderTargetInheritance(bool enabled) noexcept; // texture_cache/texture_cache_base.h

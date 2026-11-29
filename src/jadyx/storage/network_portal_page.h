@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Jadyx Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdint>
+#include <string>
 #include <string_view>
 namespace Jadyx::PortalWeb {
 // The page is laid out like the console frontend: the wordmark and segmented tabs in the header,
@@ -120,6 +122,17 @@ button.back{height:34px;padding:0 14px;margin-bottom:20px;font-size:13px;color:v
 .items li{display:flex;align-items:center;gap:14px;padding:12px 14px;border-radius:14px;background:var(--row);border:1px solid var(--line)}
 .items li span{flex:1;min-width:0}.items b{display:block;font-weight:600;overflow-wrap:anywhere}.items small{display:block;font-size:13px}
 .items li.empty{justify-content:center;color:var(--muted)}.items button{height:36px;padding:0 16px}
+.items .meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin-top:4px}.items .meta small{display:inline}
+.loc{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 9px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.02em;white-space:nowrap;
+ color:var(--hint);background:rgba(255,255,255,.05);border:1px solid var(--line)}.loc .ico{width:13px;height:13px;stroke-width:2}
+.loc.dev{color:var(--cyan);background:rgba(168,85,247,.1);border-color:rgba(168,85,247,.3)}.loc.ext{color:var(--muted);background:none}
+.row-actions{display:flex;align-items:center;gap:8px;flex:none}
+button.move{display:inline-flex;align-items:center;gap:7px;color:var(--hint)}button.move .ico{width:15px;height:15px;stroke-width:2}
+button.move.dev:hover:not(:disabled){color:var(--cyan);border-color:rgba(168,85,247,.4)}
+.moving{display:flex;flex-direction:column;align-items:flex-end;gap:6px;width:180px;flex:none}.moving em{font-style:normal;font-size:12px;font-weight:600;color:var(--cyan);font-variant-numeric:tabular-nums;white-space:nowrap}
+.moving progress{height:6px}.items li.busy-row{border-color:rgba(168,85,247,.35)}
+#content-where{margin:0 0 8px}#content-where button{display:inline-flex;align-items:center;gap:7px}#content-where .ico{width:15px;height:15px;stroke-width:2}
+#content-where-hint{font-size:13px;margin:0 0 16px;font-variant-numeric:tabular-nums}#content-where-hint b{color:var(--text);font-weight:600}#content-where-hint.dev b{color:var(--cyan)}
 #save-intro,#save-warning{font-size:13px;margin:0 0 16px}#save-pane .drop{margin-top:20px}#save-warning{margin-top:12px}#logs-help{margin-top:6px;max-width:44em}
 #save-error{margin:0 0 16px;padding:12px 14px;border-radius:12px;color:var(--warn);background:rgba(240,194,122,.08);border:1px solid rgba(240,194,122,.24);overflow-wrap:anywhere}
 button.link{height:auto;padding:0;border:0;background:none;color:var(--cyan);text-decoration:underline;font-weight:500}button.link:hover:not(:disabled){background:none}
@@ -140,6 +153,8 @@ body.updating .tabs{visibility:hidden}body.updating #view-content,body.updating 
 .steps h3{margin-top:7px}.steps li:not(.done):not(.now) h3{color:var(--muted)}.steps p{margin-top:4px;max-width:36em}.steps .actions{margin-top:16px}
 a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px;border-radius:999px;border:1px solid var(--line);font-size:14px;font-weight:600;
  color:var(--hint);text-decoration:none}a.pill:hover{color:var(--text);border-color:rgba(255,255,255,.3)}a.pill .ico{width:16px;height:16px}
+a.pill#nx-open{color:var(--canvas);background:var(--text);border-color:transparent}
+#nx-note{margin-top:4px}#nx-note:empty{display:none}#nx-url{width:100%}
 .keep{padding:14px 16px;border-radius:14px;color:var(--warn);background:rgba(240,194,122,.08);border:1px solid rgba(240,194,122,.24)}
 #update-skip{margin:24px 0 0;align-self:center}.update-foot{display:flex;justify-content:center}
 .installing{padding:24px 0 8px;text-align:center}.installing p{max-width:30em;margin:10px auto 0}.installing button{margin-top:24px}
@@ -149,6 +164,7 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 @media(max-width:860px){.bar{grid-template-columns:minmax(0,1fr) auto;padding:12px 16px;row-gap:12px}.tabs{grid-column:1/-1}.tabs button{flex:1}
  .shell{padding:20px 16px 32px}
  #message,#amiibo-note{top:132px}.head-row{flex-direction:column}
+ .items li:has(.row-actions),.items li:has(.moving){flex-wrap:wrap}.row-actions{width:100%}.row-actions button{flex:1}.moving{width:100%;align-items:stretch}
  .grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}.hero{grid-template-columns:72px minmax(0,1fr)}.hero .art{width:72px}.hero .danger{grid-column:1/-1}
  .card{padding:22px}h1{font-size:28px;line-height:34px}.actions button{flex:1 1 calc(50% - 10px);height:auto;min-height:44px;padding:10px 16px;line-height:1.25}#code{font-size:28px;letter-spacing:.28em;text-indent:.28em}}
 @media(max-width:600px){.update-top{flex-direction:column}.steps li{gap:14px}.steps .actions>*{flex:1 1 100%;justify-content:center}}
@@ -156,7 +172,7 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 <body><header class="bar"><div class="brand"><img src="/logo.png" alt="GrungeBOX" width="44" height="44"><span class="word">GRUNGEBOX</span><span class="caps">Portal</span></div>
-<nav class="tabs" role="tablist"><button id="tab-games" role="tab" aria-selected="true">Games</button><button id="tab-amiibo" role="tab" aria-selected="false" hidden>Amiibo</button><button id="tab-system" role="tab" aria-selected="false">System</button></nav>
+<nav class="tabs" role="tablist"><button id="tab-games" role="tab" aria-selected="true">Games</button><button id="tab-amiibo" role="tab" aria-selected="false" hidden>Amiibo</button><button id="tab-nextendo" role="tab" aria-selected="false" hidden>Nextendo</button><button id="tab-system" role="tab" aria-selected="false">System</button></nav>
 <span class="link" role="status"><i></i><span class="status-off" id="status-off">Not connected</span><span class="status-on" id="status-on">Connected</span></span></header>
 <div class="shell"><p id="message" role="alert"></p>
 <main class="gate"><img src="/logo.png" alt="" width="132" height="132"><p class="kicker" id="kicker">Local network portal</p><h1 id="title">Connect to your console</h1>
@@ -183,8 +199,8 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 <div class="view" id="view-content">
 <section id="upload" class="card" hidden><button class="back" id="upload-back">← Library</button><div class="head"><h2 id="uploadtitle">Import games</h2><p id="uploadintro">Base games only. Choose where your console keeps them.</p></div>
 <nav class="seg" id="where" role="tablist" hidden><button id="where-internal" role="tab" aria-selected="true">Internal storage</button><button id="where-developer" role="tab" aria-selected="false">Dev storage (D:)</button></nav>
-<label class="drop" id="files-zone"><input id="files" type="file" accept=".nsp,.xci,.nro" multiple><svg class="ico" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-<strong id="fileslabel">Choose NSP, XCI or NRO files</strong><span id="files-drop">or drop them here</span><span class="picked" id="files-picked"></span></label>
+<label class="drop" id="files-zone"><input id="files" type="file" accept=".nsp,.xci,.nro,.nsz,.xcz,.nca" multiple><svg class="ico" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+<strong id="fileslabel">Choose NSP, NSZ, XCI, XCZ, NCA or NRO files</strong><span id="files-drop">or drop them here</span><span class="picked" id="files-picked"></span></label>
 <div class="field" id="name-field" hidden><label id="namelabel" for="name">Destination name (one file)</label><input id="name" maxlength="100" autocomplete="off"></div>
 <div class="actions"><button id="send" class="primary">Upload / resume</button><button id="pause">Pause</button><button id="rename">Rename pending file</button>
 <button class="danger" id="discard">Discard partial file</button></div>
@@ -198,8 +214,10 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 <p id="game-warning"></p>
 <nav class="seg" role="tablist"><button id="kind-update" role="tab" aria-selected="true">Updates</button><button id="kind-dlc" role="tab" aria-selected="false">DLC</button><button id="kind-save" role="tab" aria-selected="false">Save</button></nav>
 <ul class="items" id="items"></ul>
-<label class="drop" id="content-zone"><input id="content-files" type="file" accept=".nsp,.xci" multiple><svg class="ico" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-<strong id="content-pick">Choose update NSP or XCI files</strong><span id="content-drop">or drop them here</span><span class="picked" id="content-picked"></span></label>
+<nav class="seg" id="content-where" role="tablist" hidden><button id="content-where-internal" role="tab" aria-selected="true"><svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg><span id="content-where-internal-label">Internal storage</span></button><button id="content-where-developer" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13 7.5 5h9L19 13M7 16.5h.01"/></svg><span id="content-where-developer-label">Dev storage (D:)</span></button></nav>
+<p id="content-where-hint" hidden></p>
+<label class="drop" id="content-zone"><input id="content-files" type="file" accept=".nsp,.xci,.nsz,.xcz" multiple><svg class="ico" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+<strong id="content-pick">Choose update NSP, NSZ, XCI or XCZ files</strong><span id="content-drop">or drop them here</span><span class="picked" id="content-picked"></span></label>
 <div id="save-pane" hidden><p id="save-intro"></p><div class="actions"><button id="save-download" class="primary">Download save</button></div>
 <label class="drop"><input id="save-file" type="file" accept=".zip,.7z,.rar"><svg class="ico" viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
 <strong id="save-pick">Choose the save (.zip, .7z or .rar)</strong><span id="save-drop">or drop it here</span><span class="picked" id="save-picked"></span></label>
@@ -223,6 +241,15 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 <label class="drop"><input id="amiibo-key-file" type="file" accept=".bin"><svg class="ico" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M14 9l2 2"/></svg>
 <strong id="amiibo-key-pick"></strong><span class="picked" id="amiibo-key-picked"></span></label>
 <div class="actions"><button id="amiibo-key-send" class="primary"></button><button class="danger" id="amiibo-key-remove"></button></div></div></section></div>
+<div class="view" id="view-nextendo" hidden><section class="card" id="nextendo"><p class="kicker">Nextendo</p><h1 id="nx-title"></h1><p id="nx-intro"></p>
+<ol class="steps" id="nx-steps">
+<li id="nx-step-1"><span class="n">1</span><div><h3 id="nx-s1"></h3><p id="nx-s1b"></p>
+<div class="actions"><a class="pill" id="nx-open" target="_blank" rel="noopener noreferrer" hidden><svg class="ico" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg><span id="nx-open-label"></span></a></div></div></li>
+<li id="nx-step-2"><span class="n">2</span><div><h3 id="nx-s2"></h3><p id="nx-s2b"></p></div></li>
+<li id="nx-step-3"><span class="n">3</span><div><h3 id="nx-s3"></h3>
+<div class="field"><label id="nx-label" for="nx-url"></label><input id="nx-url" maxlength="2048" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url" placeholder="http://127.0.0.1/callback?code=…"></div>
+<div class="actions"><button class="primary" id="nx-send"></button></div></div></li>
+</ol><p id="nx-note" role="status" aria-live="polite"></p></section></div>
 <div class="view" id="view-system" hidden><nav class="seg" role="tablist"><button id="cat-keys" role="tab" aria-selected="true">Keys</button><button id="cat-firmware" role="tab" aria-selected="false">Firmware</button><button id="cat-logs" role="tab" aria-selected="false" hidden>Logs</button></nav>
 <section id="system-upload" class="card" hidden><div class="head"><h2 id="system-title">Keys and firmware</h2><p id="system-intro">Everything is checked before installing. Your current files stay until you confirm.</p></div>
 <article class="sub" id="keys-pane"><h3 id="keys-title">Import keys</h3><p id="keys-help">ZIP or prod.keys / title.keys.</p>
@@ -252,40 +279,40 @@ a.pill{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px
 const $=id=>document.getElementById(id),lang=navigator.language.toLowerCase(),es=lang.startsWith('es'),pt=lang.startsWith('pt');
 const words=pt?{
  title:'Conecte-se ao seu console',intro:'Digite o código temporário que o GrungeBOX mostra. Mantenha o app aberto na biblioteca.',label:'Código de conexão',connect:'Conectar',
- uploadtitle:'Importar jogos',uploadintro:'Somente jogos base. Escolha onde o console os guarda.','where-internal':'Armazenamento interno','where-developer':'Armazenamento dev (D:)',fileslabel:'Selecionar arquivos NSP, XCI ou NRO',
+ uploadtitle:'Importar jogos',uploadintro:'Somente jogos base. Escolha onde o console os guarda.','where-internal':'Armazenamento interno','where-developer':'Armazenamento dev (D:)',fileslabel:'Selecionar arquivos NSP, NSZ, XCI, XCZ, NCA ou NRO',
  namelabel:'Nome de destino (um único arquivo)',send:'Enviar / retomar',rename:'Renomear arquivo pendente',pause:'Pausar',discard:'Apagar arquivo parcial',
  kicker:'Portal da rede local','status-off':'Desconectado','status-on':'Conectado','code-hint':'4 dígitos · muda cada vez que você abre o portal','files-drop':'ou arraste-os para cá',files:'arquivos',
  privacy:'Rede local · Conexão HTTP sem criptografia.',ok:'Conexão estabelecida.',bad:'Código incorreto ou expirado. Gere outro no GrungeBOX.',
  lost:'A conexão foi encerrada. Conecte-se de novo pelo GrungeBOX; o progresso confirmado é mantido.',free:'Espaço livre',confirmed:'Confirmado',
- speed:'Velocidade',eta:'Tempo restante',queue:'Na fila',choose:'Selecione um ou mais arquivos NSP, XCI ou NRO.',same:'Há outro arquivo pendente. Selecione o mesmo arquivo para retomá-lo ou apague a transferência parcial.',
+ speed:'Velocidade',eta:'Tempo restante',queue:'Na fila',choose:'Selecione um ou mais arquivos NSP, NSZ, XCI, XCZ, NCA ou NRO.',same:'Há outro arquivo pendente. Selecione o mesmo arquivo para retomá-lo ou apague a transferência parcial.',
  receiving:'Recebendo',paused:'Pausado. Selecione o mesmo arquivo para continuar.',ready:'Aguardando validação',validating:'Validando arquivo',publishing:'Adicionando à biblioteca',complete:'Instalado na biblioteca',
  busy:'Aguarde o fim da operação no GrungeBOX.',exists:'Esse nome já existe. Altere o nome de destino e tente de novo.',space:'Não há espaço suficiente.',
- file:'Nome ou arquivo inválido. Selecione um NSP, XCI ou NRO.',base:'Somente jogos base são aceitos; não atualizações, DLC nem pacotes mistos.',
- nsp:'A estrutura do arquivo é inválida.',incomplete:'O arquivo está incompleto.',keys:'Não foi possível ler os metadados. Verifique as chaves do seu console e o arquivo.',
+ file:'Nome ou arquivo inválido. Selecione um NSP, NSZ, XCI, XCZ, NCA ou NRO.',base:'Somente jogos base são aceitos; não atualizações, DLC nem pacotes mistos.',
+ nsp:'A estrutura do arquivo é inválida.',solid:'NSZ/XCZ com compressão sólida não é compatível. Use um com compressão em blocos.',incomplete:'O arquivo está incompleto.',keys:'Não foi possível ler os metadados. Verifique as chaves do seu console e o arquivo.',
  disk:'Não foi possível gravar ou publicar o arquivo.',interrupted:'Transferência interrompida. Você pode retomar a partir do progresso confirmado.',
  partial:'Há uma transferência pendente. Retome ou apague.',recovery:'Não foi possível recuperar o arquivo parcial. Apague-o antes de iniciar outro.',unavailable:'A importação não está disponível no momento.',destination:'O armazenamento dev (D:) não está disponível. Escolha o armazenamento interno.',
  attempts:'Tentativas demais. Aguarde um minuto.',version:'Versão de transferência incompatível. Recarregue a página.',idle:'Pronto para importar.'
 }:es?{
  title:'Conecta con tu consola',intro:'Introduce el código temporal que muestra GrungeBOX. Mantén la app abierta en la biblioteca.',label:'Código de conexión',connect:'Conectar',
- uploadtitle:'Importar juegos',uploadintro:'Solo juegos base. Elige dónde los guarda la consola.','where-internal':'Almacenamiento interno','where-developer':'Almacenamiento dev (D:)',fileslabel:'Seleccionar archivos NSP, XCI o NRO',
+ uploadtitle:'Importar juegos',uploadintro:'Solo juegos base. Elige dónde los guarda la consola.','where-internal':'Almacenamiento interno','where-developer':'Almacenamiento dev (D:)',fileslabel:'Seleccionar archivos NSP, NSZ, XCI, XCZ, NCA o NRO',
  namelabel:'Nombre de destino (un solo archivo)',send:'Subir / reanudar',rename:'Renombrar archivo pendiente',pause:'Pausar',discard:'Eliminar archivo parcial',
  kicker:'Portal de red local','status-off':'Sin conectar','status-on':'Conectado','code-hint':'4 dígitos · cambia cada vez que abres el portal','files-drop':'o arrástralos aquí',files:'archivos',
  privacy:'Red local · Conexión HTTP sin cifrado.',ok:'Conexión establecida.',bad:'Código incorrecto o caducado. Genera otro en GrungeBOX.',
  lost:'La conexión se ha cerrado. Vuelve a conectarte desde GrungeBOX; el progreso confirmado se conserva.',free:'Espacio libre',confirmed:'Confirmado',
- speed:'Velocidad',eta:'Tiempo restante',queue:'En cola',choose:'Selecciona uno o varios archivos NSP, XCI o NRO.',same:'Hay un archivo pendiente distinto. Selecciona el mismo archivo para reanudarlo o elimina la transferencia parcial.',
+ speed:'Velocidad',eta:'Tiempo restante',queue:'En cola',choose:'Selecciona uno o varios archivos NSP, NSZ, XCI, XCZ, NCA o NRO.',same:'Hay un archivo pendiente distinto. Selecciona el mismo archivo para reanudarlo o elimina la transferencia parcial.',
  receiving:'Recibiendo',paused:'En pausa. Selecciona el mismo archivo para continuar.',ready:'Esperando a validar',validating:'Validando archivo',publishing:'Añadiendo a la biblioteca',complete:'Instalado en la biblioteca',
  busy:'Espera a que termine la operación en GrungeBOX.',exists:'Ese nombre ya existe. Cambia el nombre de destino y vuelve a intentarlo.',space:'No hay espacio suficiente.',
- file:'Nombre o archivo no válido. Selecciona un NSP, XCI o NRO.',base:'Solo se admiten juegos base; no actualizaciones, DLC ni paquetes mezclados.',
- nsp:'La estructura del archivo no es válida.',incomplete:'El archivo está incompleto.',keys:'No se pueden leer sus metadatos. Revisa las claves de tu consola y el archivo.',
+ file:'Nombre o archivo no válido. Selecciona un NSP, NSZ, XCI, XCZ, NCA o NRO.',base:'Solo se admiten juegos base; no actualizaciones, DLC ni paquetes mezclados.',
+ nsp:'La estructura del archivo no es válida.',solid:'Los NSZ/XCZ con compresión sólida no son compatibles. Usa uno comprimido por bloques.',incomplete:'El archivo está incompleto.',keys:'No se pueden leer sus metadatos. Revisa las claves de tu consola y el archivo.',
  disk:'No se pudo escribir o publicar el archivo.',interrupted:'Transferencia interrumpida. Puedes reanudar desde el progreso confirmado.',
  partial:'Hay una transferencia pendiente. Reanúdala o elimínala.',recovery:'No se pudo recuperar el parcial. Elimínalo antes de iniciar otro.',unavailable:'La importación no está disponible en este momento.',destination:'El almacenamiento dev (D:) no está disponible. Elige el almacenamiento interno.',
  attempts:'Demasiados intentos. Espera un minuto.',version:'Versión de transferencia incompatible. Recarga la página.',idle:'Listo para importar.'
 }:{ok:'Connected.',bad:'Incorrect or expired code. Generate another in GrungeBOX.',lost:'Connection closed. Reconnect in GrungeBOX; confirmed progress is retained.',
- free:'Free space','where-internal':'Internal storage','where-developer':'Dev storage (D:)',confirmed:'Confirmed',speed:'Speed',eta:'Time left',queue:'Queued',choose:'Choose one or more NSP, XCI or NRO files.',files:'files',
+ free:'Free space','where-internal':'Internal storage','where-developer':'Dev storage (D:)',confirmed:'Confirmed',speed:'Speed',eta:'Time left',queue:'Queued',choose:'Choose one or more NSP, NSZ, XCI, XCZ, NCA or NRO files.',files:'files',
  same:'A different file is pending. Select the same file to resume, or discard the partial upload.',receiving:'Receiving',paused:'Paused. Select the same file to continue.',
  ready:'Waiting for validation',validating:'Validating file',publishing:'Adding to library',complete:'Installed in your library',busy:'Wait for the operation in GrungeBOX to finish.',
- exists:'This destination already exists. Change its name and try again.',space:'Not enough free space.',file:'Invalid filename or file. Choose an NSP, XCI or NRO file.',
- base:'Base games only; updates, DLC and mixed packages are not supported.',nsp:'Invalid file structure.',incomplete:'The file is incomplete.',
+ exists:'This destination already exists. Change its name and try again.',space:'Not enough free space.',file:'Invalid filename or file. Choose an NSP, NSZ, XCI, XCZ, NCA or NRO file.',
+ base:'Base games only; updates, DLC and mixed packages are not supported.',nsp:'Invalid file structure.',solid:'Solid-compressed NSZ/XCZ is not supported. Use a block-compressed one.',incomplete:'The file is incomplete.',
  keys:'Cannot read its metadata. Check your console keys and the file.',disk:'Could not write or publish this file.',
  interrupted:'Transfer interrupted. You can resume from confirmed progress.',partial:'An upload is pending. Resume or discard it.',
  recovery:'Cannot recover the partial file. Discard it before starting another.',unavailable:'Import is currently unavailable.',destination:'Dev storage (D:) is not available. Choose internal storage.',
@@ -298,11 +325,13 @@ const nav=pt?{add:'Adicionar jogos',uploading:'Envio em andamento'}:es?{add:'Añ
 for(const [id,text]of Object.entries(labels))$(id).textContent=text;
 if(es||pt)document.title='Portal GrungeBOX';
 // The header's tabs, one view each; one is shown.
-const tabs=[['tab-games','view-content'],['tab-amiibo','view-amiibo'],['tab-system','view-system']];
+const tabs=[['tab-games','view-content'],['tab-amiibo','view-amiibo'],['tab-nextendo','view-nextendo'],['tab-system','view-system']];
 function choose(group,chosen){for(const [button,view]of group){$(button).ariaSelected=String(button===chosen);$(view).hidden=button!==chosen;}}
 for(const [button]of tabs)$(button).addEventListener('click',()=>{
  const again=$(button).ariaSelected==='true';choose(tabs,button);$('message').textContent='';
  if(button==='tab-amiibo')loadAmiibo();
+ // A finished sign-in's answer stays until the player moves on.
+ if(button!=='tab-nextendo'&&nxDone){nxDone=false;renderNextendo();}
  // Games pressed again, from a game or from importing, is the way back to the library.
  if(button==='tab-games'&&again&&state.library){gameId='';armed='';choosePane('library');}
 });
@@ -363,15 +392,26 @@ function render(){
  renderSystem();
  renderLibrary();
  renderAmiibo();
+ renderNextendo();
 }
-async function refresh(){const response=await api('/api/v1/status');state=await response.json();render();followLibrary();return state;}
-$('pair').addEventListener('submit',async event=>{
- event.preventDefault();$('connect').disabled=true;$('message').textContent='';
- try{
- const response=await fetch('/api/v1/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('code').value})});
- if(!response.ok){$('connection').textContent=response.status===429?words.attempts:words.bad;return;}
- session=(await response.json()).session;$('code').value='';$('pair').hidden=true;$('connection').textContent=words.ok;
- await refresh();clearInterval(timer);let polling=false;
+// This page's version, filled in by the console when it serves it. A tab left open across a
+// Jadyx update keeps running the old page; the console names the page it serves now in the
+// status, and the old one hands its session to a reload so nobody types the code again.
+const pageVersion='@@PAGE_VERSION@@';
+let reloading=false;
+function newerPage(){
+ if(reloading||!state.page||state.page===pageVersion)return false;
+ // Once per version: if the reload still brings an old page, keep working instead of looping.
+ try{if(sessionStorage.getItem('jadyx-reloaded')===state.page)return false;
+  sessionStorage.setItem('jadyx-reloaded',state.page);
+  if(!running&&!contentRunning&&!systemRunning)sessionStorage.setItem('jadyx-session',session);}catch{return false;}
+ reloading=true;clearInterval(timer);location.reload();return true;
+}
+async function refresh(){const response=await api('/api/v1/status');state=await response.json();if(newerPage())return state;render();followLibrary();return state;}
+async function connected(token){
+ session=token;$('code').value='';$('pair').hidden=true;$('connection').textContent=words.ok;
+ await refresh();if(reloading)return;clearInterval(timer);let polling=false;
+ openLinked();
  // An upload left unfinished is what the player came back for.
  if(state.uploads&&state.transfer?.id&&state.transfer.phase!=='complete'){pane='games';render();}
  timer=setInterval(async()=>{if(polling)return;polling=true;try{await refresh();failures=0;$('connection').textContent=words.ok;}catch(error){
@@ -380,8 +420,31 @@ $('pair').addEventListener('submit',async event=>{
  else if(error.message==='lost'){clearInterval(timer);stopped=true;if(currentXHR)currentXHR.abort();session='';$('pair').hidden=false;$('upload').hidden=true;$('connection').textContent=words.lost;}
  else $('connection').textContent=words.interrupted;
  }finally{polling=false;}},1000);
+}
+$('pair').addEventListener('submit',async event=>{
+ event.preventDefault();$('connect').disabled=true;$('message').textContent='';
+ try{
+ const response=await fetch('/api/v1/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('code').value})});
+ if(!response.ok){$('connection').textContent=response.status===429?words.attempts:words.bad;return;}
+ await connected((await response.json()).session);
  }catch{$('connection').textContent=words.lost;}finally{$('connect').disabled=false;}
 });
+// The session an older copy of this page handed over before reloading; read once, then gone.
+(()=>{let token='';try{token=sessionStorage.getItem('jadyx-session')||'';sessionStorage.removeItem('jadyx-session');}catch{}
+ if(token)connected(token).catch(()=>{session='';$('pair').hidden=false;$('connection').textContent=words.lost;});})();
+// A link from the console's QR code: #pair=<code> connects this browser at once and #open=<tab>
+// then shows that tab. The fragment never reaches the network and leaves the address bar here,
+// so the code stays out of the history; it pairs once anyway.
+let linkedTab='';
+function openLinked(){
+ const tab={games:'tab-games',amiibo:'tab-amiibo',nextendo:'tab-nextendo',system:'tab-system'}[linkedTab];linkedTab='';
+ if(tab&&!$(tab).hidden&&$(tab).ariaSelected!=='true')$(tab).click();
+}
+(()=>{if(location.hash.length<2)return;const link=new URLSearchParams(location.hash.slice(1));
+ try{history.replaceState(null,'',location.pathname+location.search);}catch{}
+ linkedTab=link.get('open')||'';const code=(link.get('pair')||'').replace(/\D/g,'').slice(0,4);
+ if(code.length===4&&!session){$('code').value=code;$('pair').requestSubmit?.();}
+ else if(session)setTimeout(openLinked,0);})();
 // Only digits; the eighth one connects without reaching for the button.
 $('code').addEventListener('input',()=>{const code=$('code').value.replace(/\D/g,'').slice(0,4);$('code').value=code;
  if(code.length===4&&!$('connect').disabled)$('pair').requestSubmit?.();});
@@ -481,36 +544,70 @@ $('rename').addEventListener('click',async()=>{try{await api('/api/v1/uploads/'+
 // same second press the console asks for.
 const libraryWords=pt?{
  title:'Sua biblioteca',intro:'Abra um jogo para gerenciar suas atualizações, DLC e save, ou para apagá-lo.',empty:'Ainda não há jogos.',back:'← Biblioteca',
- update:'Atualizações',dlc:'DLC',none_update:'Nenhuma atualização instalada.',none_dlc:'Nenhum DLC instalado.',pick_update:'Selecionar NSP ou XCI de atualização',pick_dlc:'Selecionar NSP ou XCI de DLC',
+ update:'Atualizações',dlc:'DLC',none_update:'Nenhuma atualização instalada.',none_dlc:'Nenhum DLC instalado.',pick_update:'Selecionar NSP, NSZ, XCI ou XCZ de atualização',pick_dlc:'Selecionar NSP, NSZ, XCI ou XCZ de DLC',
  send:'Enviar e instalar',remove_game:'Apagar jogo',remove:'Apagar',confirm:'Clique de novo para confirmar',external_item:'Pasta externa',
  warning:'Apagar o jogo remove também seus saves, atualizações e DLC deste console. Mods e cheats são mantidos. Não pode ser desfeito.',
  external:'Este jogo está em uma pasta externa; o GrungeBOX não apaga arquivos de lá.',removing:'Apagando…',removed_game:'Jogo apagado.',removed:'Conteúdo apagado.',
  ready:'Aguardando instalação',validating:'Instalando',complete:'Instalado',idle:'Escolha arquivos para instalar.',failed:'Não foi possível concluir a operação.',
  game:'O jogo não está mais na biblioteca ou não pôde ser apagado.',content:'Não foi possível apagar esse conteúdo.',saves:'O jogo foi apagado, mas alguns saves não puderam ser removidos.',
  wrong_game:'Esse pacote pertence a outro jogo.',kind:'O pacote não é do tipo escolhido (atualização ou DLC).',conflict:'Já existe uma versão conflitante desse conteúdo.',
- hash:'O pacote está danificado.',requirements:'O pacote exige uma versão mais nova do jogo ou do firmware.',unsupported:'Esse pacote não é compatível.',invalid:'O pacote não é válido.',metadata:'Recarregue a página e tente de novo.'
+ hash:'O pacote está danificado.',requirements:'O pacote exige uma versão mais nova do jogo ou do firmware.',unsupported:'Esse pacote não é compatível.',invalid:'O pacote não é válido.',metadata:'Recarregue a página e tente de novo.',
+ loc_internal:'Interno',loc_developer:'Dev (D:)',to_developer:'Mover para D:',to_internal:'Mover para interno',
+ move_dev_title:'Copia para o armazenamento dev (D:) e libera espaço interno. Ele é apagado se você mudar seu tamanho.',move_internal_title:'Copia de volta para o armazenamento interno do app.',
+ moving:'Movendo…',moving_to_developer:'Movendo para D:',moving_to_internal:'Movendo para interno',moved_developer:'Movido para o armazenamento dev (D:).',moved_internal:'Movido para o armazenamento interno.',
+ unlink:'Remover da lista',unlink_title:'Tira da lista do GrungeBOX. O arquivo da pasta externa não é apagado.',unlinked:'Removido da lista; o arquivo continua na pasta externa.',
+ no_room:'não cabe',no_room_title:'Faltam {need} livres no destino.',
+ copy_internal:'Copiar para interno',copy_developer:'Copiar para D:',copy_internal_title:'Faz uma cópia no armazenamento interno do app. O arquivo da pasta externa não é tocado.',copy_dev_title:'Faz uma cópia no armazenamento dev (D:). O arquivo da pasta externa não é tocado. Ela é apagada se você mudar o tamanho do armazenamento.',
+ copying_to_internal:'Copiando para interno',copying_to_developer:'Copiando para D:',copied_internal:'Copiado para o armazenamento interno.',copied_developer:'Copiado para o armazenamento dev (D:).',
+ move_failed:'Não foi possível mover; o conteúdo continua onde estava.',destination:'O armazenamento dev (D:) não está disponível. Configure-o no Dev Home → Manage dev storage.',
+ missing:'A cópia não está mais no console (o armazenamento dev é apagado ao mudar de tamanho). Apague-a e envie de novo.',
+ where_internal:'Armazenamento interno',where_developer:'Armazenamento dev (D:)',
+ where_internal_hint:'Fica no espaço do app · <b>{free}</b> livres.',where_developer_hint:'Fica no D: · <b>{free}</b> livres. É apagado se você mudar o tamanho do armazenamento dev.'
 }:es?{
  title:'Tu biblioteca',intro:'Abre un juego para gestionar sus actualizaciones, DLC y partida, o para eliminarlo.',empty:'Todavía no hay juegos.',back:'← Biblioteca',
- update:'Actualizaciones',dlc:'DLC',none_update:'No hay actualizaciones instaladas.',none_dlc:'No hay DLC instalados.',pick_update:'Seleccionar NSP o XCI de actualización',pick_dlc:'Seleccionar NSP o XCI de DLC',
+ update:'Actualizaciones',dlc:'DLC',none_update:'No hay actualizaciones instaladas.',none_dlc:'No hay DLC instalados.',pick_update:'Seleccionar NSP, NSZ, XCI o XCZ de actualización',pick_dlc:'Seleccionar NSP, NSZ, XCI o XCZ de DLC',
  send:'Subir e instalar',remove_game:'Eliminar juego',remove:'Eliminar',confirm:'Pulsa otra vez para confirmar',external_item:'Carpeta externa',
  warning:'Eliminar el juego borra también sus partidas, actualizaciones y DLC de esta consola. Los mods y trucos se conservan. No se puede deshacer.',
  external:'Este juego está en una carpeta externa; GrungeBOX no borra archivos de ahí.',removing:'Eliminando…',removed_game:'Juego eliminado.',removed:'Contenido eliminado.',
  ready:'Esperando a instalar',validating:'Instalando',complete:'Instalado',idle:'Selecciona archivos para instalar.',failed:'No se pudo completar la operación.',
  game:'El juego ya no está en la biblioteca o no se pudo eliminar.',content:'No se pudo eliminar ese contenido.',saves:'El juego se eliminó, pero algunas partidas no se pudieron borrar.',
  wrong_game:'Ese paquete es de otro juego.',kind:'El paquete no es del tipo elegido (actualización o DLC).',conflict:'Ya hay una versión de ese contenido que choca con esta.',
- hash:'El paquete está dañado.',requirements:'El paquete necesita una versión más nueva del juego o del firmware.',unsupported:'Ese paquete no es compatible.',invalid:'El paquete no es válido.',metadata:'Recarga la página y vuelve a intentarlo.'
+ hash:'El paquete está dañado.',requirements:'El paquete necesita una versión más nueva del juego o del firmware.',unsupported:'Ese paquete no es compatible.',invalid:'El paquete no es válido.',metadata:'Recarga la página y vuelve a intentarlo.',
+ loc_internal:'Interno',loc_developer:'Dev (D:)',to_developer:'Mover a D:',to_internal:'Mover a interno',
+ move_dev_title:'Lo copia al almacenamiento dev (D:) y libera espacio interno. Se borra si cambias su tamaño.',move_internal_title:'Lo copia de vuelta al almacenamiento interno de la app.',
+ moving:'Moviendo…',moving_to_developer:'Moviendo a D:',moving_to_internal:'Moviendo a interno',moved_developer:'Movido al almacenamiento dev (D:).',moved_internal:'Movido al almacenamiento interno.',
+ unlink:'Quitar',unlink_title:'Lo quita de la lista de GrungeBOX. El archivo de la carpeta externa no se borra.',unlinked:'Quitado de la lista; el archivo sigue en la carpeta externa.',
+ no_room:'no cabe',no_room_title:'Faltan {need} libres en el destino.',
+ copy_internal:'Copiar a interno',copy_developer:'Copiar a D:',copy_internal_title:'Hace una copia en el almacenamiento interno de la app. El archivo de la carpeta externa no se toca.',copy_dev_title:'Hace una copia en el almacenamiento dev (D:). El archivo de la carpeta externa no se toca. Se borra si cambias el tamaño de ese almacenamiento.',
+ copying_to_internal:'Copiando a interno',copying_to_developer:'Copiando a D:',copied_internal:'Copiado al almacenamiento interno.',copied_developer:'Copiado al almacenamiento dev (D:).',
+ move_failed:'No se pudo mover; el contenido sigue donde estaba.',destination:'El almacenamiento dev (D:) no está disponible. Configúralo en Dev Home → Manage dev storage.',
+ missing:'La copia ya no está en la consola (el almacenamiento dev se borra al cambiar su tamaño). Elimínala y vuelve a subirla.',
+ where_internal:'Almacenamiento interno',where_developer:'Almacenamiento dev (D:)',
+ where_internal_hint:'Se guarda en el espacio de la app · <b>{free}</b> libres.',where_developer_hint:'Se guarda en D: · <b>{free}</b> libres. Se borra si cambias el tamaño del almacenamiento dev.'
 }:{
  title:'Your library',intro:'Open a game to manage its updates, DLC and save, or to delete it.',empty:'No games yet.',back:'← Library',
- update:'Updates',dlc:'DLC',none_update:'No updates installed.',none_dlc:'No DLC installed.',pick_update:'Choose update NSP or XCI files',pick_dlc:'Choose DLC NSP or XCI files',
+ update:'Updates',dlc:'DLC',none_update:'No updates installed.',none_dlc:'No DLC installed.',pick_update:'Choose update NSP, NSZ, XCI or XCZ files',pick_dlc:'Choose DLC NSP, NSZ, XCI or XCZ files',
  send:'Upload and install',remove_game:'Delete game',remove:'Delete',confirm:'Click again to confirm',external_item:'External folder',
  warning:'Deleting the game also deletes its saves, updates and DLC from this console. Mods and cheats are kept. This cannot be undone.',
  external:'This game is in an external folder; GrungeBOX does not delete files there.',removing:'Deleting…',removed_game:'Game deleted.',removed:'Content deleted.',
  ready:'Waiting to install',validating:'Installing',complete:'Installed',idle:'Choose files to install.',failed:'The operation could not be completed.',
  game:'The game is no longer in the library or could not be deleted.',content:'That content could not be deleted.',saves:'The game was deleted, but some saves could not be removed.',
  wrong_game:'That package belongs to another game.',kind:'The package is not the chosen kind (update or DLC).',conflict:'A conflicting version of this content is already installed.',
- hash:'The package is damaged.',requirements:'The package needs a newer game or firmware version.',unsupported:'That package is not supported.',invalid:'The package is not valid.',metadata:'Reload this page and try again.'};
+ hash:'The package is damaged.',requirements:'The package needs a newer game or firmware version.',unsupported:'That package is not supported.',invalid:'The package is not valid.',metadata:'Reload this page and try again.',
+ loc_internal:'Internal',loc_developer:'Dev (D:)',to_developer:'Move to D:',to_internal:'Move to internal',
+ move_dev_title:'Copies it to Dev storage (D:) and frees internal space. That storage is erased if you change its size.',move_internal_title:'Copies it back to the app\'s internal storage.',
+ moving:'Moving…',moving_to_developer:'Moving to D:',moving_to_internal:'Moving to internal',moved_developer:'Moved to Dev storage (D:).',moved_internal:'Moved to internal storage.',
+ unlink:'Remove from list',unlink_title:'Removes it from the GrungeBOX list. The file in the external folder is not deleted.',unlinked:'Removed from the list; the file stays in the external folder.',
+ no_room:'does not fit',no_room_title:'{need} more free space is needed there.',
+ copy_internal:'Copy to internal',copy_developer:'Copy to D:',copy_internal_title:'Makes a copy in the app\'s internal storage. The file in the external folder is not touched.',copy_dev_title:'Makes a copy in Dev storage (D:). The file in the external folder is not touched. It is erased if you change that storage\'s size.',
+ copying_to_internal:'Copying to internal',copying_to_developer:'Copying to D:',copied_internal:'Copied to internal storage.',copied_developer:'Copied to Dev storage (D:).',
+ move_failed:'It could not be moved; the content stays where it was.',destination:'Dev storage (D:) is not available. Set it up in Dev Home → Manage dev storage.',
+ missing:'The copy is no longer on the console (Dev storage is erased when its size changes). Delete it and upload it again.',
+ where_internal:'Internal storage',where_developer:'Dev storage (D:)',
+ where_internal_hint:'Kept in the app\'s space · <b>{free}</b> free.',where_developer_hint:'Kept on D: · <b>{free}</b> free. It is erased if you change the Dev storage size.'};
 for(const [id,key]of [['library-title','title'],['library-intro','intro'],['library-empty','empty'],['game-back','back'],['upload-back','back'],['game-warning','warning'],
- ['kind-update','update'],['kind-dlc','dlc'],['content-send','send'],['content-pick','pick_update']])$(id).textContent=libraryWords[key];
+ ['kind-update','update'],['kind-dlc','dlc'],['content-send','send'],['content-pick','pick_update'],
+ ['content-where-internal-label','where_internal'],['content-where-developer-label','where_developer']])$(id).textContent=libraryWords[key];
 for(const [id,key]of [['content-drop','files-drop'],['content-pause','pause'],['content-discard','discard']])if(words[key])$(id).textContent=words[key];
 const libraryReason=error=>libraryWords[error.message]||words[error.message]||libraryWords.failed;
 // A game's save: downloaded as a .zip, loaded from an archive the player made anywhere. The file
@@ -522,7 +619,7 @@ const saveWords=pt?{
  help:'Como o arquivo deve ser?',
  direct:'✔ Os arquivos do save direto',inside:'✔ Ou dentro da pasta do jogo',archive_name:'save.zip',file1:'arquivo do save',more:'pasta/…',
  pc:'No PC (Eden ou yuzu): clique com o botão direito no jogo → Abrir pasta de save e comprima o que há dentro (ou a pasta inteira). Do Ryujinx serve a pasta …/bis/user/save/<número>/0.',
- rules:'✘ Sem senha · ✘ Sem jogos nem atualizações (.nsp/.xci) · ✘ Sem saves de outros jogos · Máximo de 1 GiB.',
+ rules:'✘ Sem senha · ✘ Sem jogos nem atualizações (.nsp/.xci/.nsz/.xcz) · ✘ Sem saves de outros jogos · Máximo de 1 GiB.',
  save_file:'Escolha um arquivo .zip, .7z ou .rar com o save.',save_limit:'O arquivo é grande demais para ser um save (máx. 1 GiB e 8192 arquivos).',
  not_archive:'O arquivo não é um compactado válido (foi renomeado para .zip?).',file_empty:'O arquivo está vazio.',
  archive:'O compactado está danificado ou incompleto. Crie-o de novo.',encrypted:'O compactado tem senha. Crie-o sem senha.',
@@ -541,7 +638,7 @@ const saveWords=pt?{
  help:'¿Cómo debe ser el archivo?',
  direct:'✔ Los archivos de la partida directamente',inside:'✔ O dentro de la carpeta del juego',archive_name:'partida.zip',file1:'archivo de la partida',more:'carpeta/…',
  pc:'En el PC (Eden o yuzu): clic derecho en el juego → Abrir carpeta de partida, y comprime lo que hay dentro (o la carpeta entera). De Ryujinx vale la carpeta …/bis/user/save/<número>/0.',
- rules:'✘ Sin contraseña · ✘ Sin juegos ni actualizaciones (.nsp/.xci) · ✘ Sin partidas de otros juegos · Máximo 1 GiB.',
+ rules:'✘ Sin contraseña · ✘ Sin juegos ni actualizaciones (.nsp/.xci/.nsz/.xcz) · ✘ Sin partidas de otros juegos · Máximo 1 GiB.',
  save_file:'Elige un archivo .zip, .7z o .rar con la partida.',save_limit:'El archivo es demasiado grande para ser una partida (máx. 1 GiB y 8192 archivos).',
  not_archive:'El archivo no es un comprimido válido (¿se renombró a .zip?).',file_empty:'El archivo está vacío.',
  archive:'El comprimido está dañado o incompleto. Vuelve a crearlo.',encrypted:'El comprimido tiene contraseña. Créalo sin contraseña.',
@@ -560,7 +657,7 @@ const saveWords=pt?{
  help:'What should the file look like?',
  direct:'✔ The save files directly',inside:'✔ Or inside the game\'s folder',archive_name:'save.zip',file1:'save file',more:'folder/…',
  pc:'On a PC (Eden or yuzu): right-click the game → Open Save Data Location, and compress what is inside (or the whole folder). From Ryujinx, the …/bis/user/save/<number>/0 folder works.',
- rules:'✘ No password · ✘ No games or updates (.nsp/.xci) · ✘ No saves of other games · 1 GiB at most.',
+ rules:'✘ No password · ✘ No games or updates (.nsp/.xci/.nsz/.xcz) · ✘ No saves of other games · 1 GiB at most.',
  save_file:'Choose a .zip, .7z or .rar file with the save.',save_limit:'The file is too large to be a save (1 GiB and 8192 files at most).',
  not_archive:'The file is not a valid archive (was it renamed to .zip?).',file_empty:'The file is empty.',
  archive:'The archive is damaged or incomplete. Create it again.',encrypted:'The archive has a password. Create it without one.',
@@ -607,9 +704,9 @@ async function checkSave(file){
  const seven=b[0]===0x37&&b[1]===0x7A&&b[2]===0xBC&&b[3]===0xAF&&b[4]===0x27&&b[5]===0x1C;
  return zip||rar||seven?'':'not_archive';
 }
-let games=[],revision=-1,libraryAt=0,gameId='',kind='update',contents=null,armed='',armedTimer=0,removalSerial=0,lastContent='';
+let games=[],revision=-1,libraryAt=0,gameId='',kind='update',contents=null,armed='',armedTimer=0,removalSerial=0,lastContent='',contentWhere='internal';
 const covers=new Map(),gone=new Set();
-const contentTarget=()=>({key:'content',base:'/api/v1/content/uploads',tag:kind+':'+gameId,metadata:{kind,application:gameId},rate:'content-rate',eta:'content-eta'});
+const contentTarget=()=>({key:'content',base:'/api/v1/content/uploads',tag:kind+':'+gameId,metadata:kind==='save'?{kind,application:gameId}:{kind,application:gameId,destination:contentWhere},rate:'content-rate',eta:'content-eta'});
 function node(tag,className,text){const n=document.createElement(tag);if(className)n.className=className;if(text)n.textContent=text;return n;}
 // Covers come with the session header, so they are fetched once into blob URLs.
 async function cover(id,art){
@@ -658,6 +755,7 @@ function chooseKind(next){
  kind=next;armed='';const save=kind==='save';
  for(const k of ['update','dlc','save'])$('kind-'+k).ariaSelected=String(k===kind);
  $('items').hidden=save;$('content-zone').hidden=save;$('content-send').hidden=save;$('save-pane').hidden=!save;
+ if(save)$('content-where').hidden=$('content-where-hint').hidden=true;
  if(!save)$('content-pick').textContent=libraryWords['pick_'+kind];else saveTree();
  renderItems();
 }
@@ -671,34 +769,106 @@ function arm(key){
  if(armed===key){armed='';clearTimeout(armedTimer);return true;}
  armed=key;clearTimeout(armedTimer);armedTimer=setTimeout(()=>{armed='';renderItems();renderAmiiboItems();render();},6000);renderItems();renderAmiiboItems();render();return false;
 }
-async function remove(path,key){
+async function remove(path,key,unlink){
  if(!arm(key))return;
- try{const data=await(await api('/api/v1/library/'+path,{method:'DELETE'})).json();removalSerial=data.removal.serial;$('message').textContent='';await refresh();}
+ try{const data=await(await api('/api/v1/library/'+path,{method:'DELETE'})).json();removalSerial=data.removal.serial;if(unlink)unlinks.add(removalSerial);$('message').textContent='';await refresh();}
+ catch(error){$('message').textContent=libraryReason(error);}
+ renderItems();
+}
+// Where the console keeps each copy: its own storage, Dev storage on D:, or the folder it was read from.
+const icons={
+ internal:'<svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>',
+ developer:'<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13 7.5 5h9L19 13M7 16.5h.01"/></svg>',
+ external:'<svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+ move:'<svg class="ico" viewBox="0 0 24 24"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg>',
+ copy:'<svg class="ico" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></svg>'};
+function iconNode(tag,className,icon,text){const n=node(tag,className);n.innerHTML=icons[icon];n.append(node('span','',text));return n;}
+function locationChip(item){
+ if(!item.internal)return iconNode('i','loc ext','external',libraryWords.external_item);
+ return item.developer?iconNode('i','loc dev','developer',libraryWords.loc_developer):iconNode('i','loc','internal',libraryWords.loc_internal);
+}
+// The move the console is running for this row, asked from any browser.
+function movingItem(id){const r=state.removal||{};return r.content===id&&!!r.destination&&(r.phase==='pending'||r.phase==='running')?r:null;}
+// Content in an external folder is copied, never moved: remember which jobs were copies.
+const copies=new Set(),unlinks=new Set();
+// What the console needs free before copying: the size plus the margin it keeps (the D: figure
+// already leaves out the reserve for app updates).
+function missingRoom(item,to){
+ const c=state.content||{},free=to==='developer'?c.developer_free_bytes:c.free_bytes;
+ if(typeof free!=='number')return 0; // Unknown yet: the console still checks before copying.
+ const need=(item.bytes||0)+(to==='developer'?0:16*1048576);
+ return need>free?need-free:0;
+}
+async function move(item,to){
+ if(libraryBusy())return;
+ $('message').textContent='';$('library-note').textContent='';
+ try{const data=await(await api('/api/v1/library/'+gameId+'/content/'+item.id+'/'+to,{method:'POST'})).json();removalSerial=data.removal.serial;if(!item.internal)copies.add(removalSerial);await refresh();}
  catch(error){$('message').textContent=libraryReason(error);}
  renderItems();
 }
 function renderItems(){
  if(!gameId||kind==='save')return;
- const list=(contents||[]).filter(c=>c.kind===kind),busy=libraryBusy();
+ const list=(contents||[]).filter(c=>c.kind===kind),busy=libraryBusy(),dev=!!(state.content||{}).developer_available;
  $('items').replaceChildren(...(list.length?list.map(item=>{
-  const row=node('li'),text=node('span'),button=node('button','danger',armed===item.id?libraryWords.confirm:libraryWords.remove);
-  text.append(node('b','',item.name||libraryWords[kind]),node('small','',[item.version,size(item.bytes||0),item.internal?'':libraryWords.external_item].filter(Boolean).join(' · ')));
-  button.disabled=busy;button.addEventListener('click',()=>remove(gameId+'/content/'+item.id,item.id));
-  row.append(text,button);return row;
+  const row=node('li'),text=node('span'),meta=node('div','meta');
+  meta.append(locationChip(item),node('small','',[item.version,size(item.bytes||0)].filter(Boolean).join(' · ')));
+  text.append(node('b','',item.name||libraryWords[kind]),meta);
+  const moving=movingItem(item.id);
+  if(moving){
+   row.className='busy-row';
+   const box=node('div','moving'),label=node('em','',libraryWords[(item.internal?'moving_to_':'copying_to_')+moving.destination]),bar=node('progress');
+   label.id='move-label';label.dataset.verb=item.internal?'moving_to_':'copying_to_';bar.id='move-bar';bar.max=1;bar.value=0;box.append(label,bar);row.append(text,box);return row;
+  }
+  // An external item only leaves the list: its file stays in the folder.
+  const actions=node('div','row-actions'),remover=node('button','danger',armed===item.id?libraryWords.confirm:libraryWords[item.internal?'remove':'unlink']);
+  if(!item.internal)remover.title=libraryWords.unlink_title;
+  // The console's own copy moves between volumes; one read from an external folder is copied
+  // into either of them and the folder is left alone.
+  const targets=item.internal?(item.developer||dev?[item.developer?'internal':'developer']:[]):(dev?['internal','developer']:['internal']);
+  for(const to of targets){
+   const words=item.internal?['to_'+to,to==='developer'?'move_dev_title':'move_internal_title']:['copy_'+to,to==='developer'?'copy_dev_title':'copy_internal_title'];
+   // Checked before asking: a copy that cannot fit is never started.
+   const missing=missingRoom(item,to);
+   const button=iconNode('button','move'+(to==='developer'?' dev':''),item.internal?'move':'copy',libraryWords[words[0]]+(missing?' · '+libraryWords.no_room:''));
+   button.title=missing?libraryWords.no_room_title.replace('{need}',size(missing)):libraryWords[words[1]];
+   button.disabled=busy||missing>0;button.addEventListener('click',()=>move(item,to));actions.append(button);
+  }
+  remover.disabled=busy;remover.addEventListener('click',()=>remove(gameId+'/content/'+item.id,item.id,!item.internal));
+  actions.append(remover);row.append(text,actions);return row;
  }):[node('li','empty',contents?libraryWords['none_'+kind]:'…')]));
+ renderMove();
 }
-let lastBusy=false;
+// The bytes copied so far, reported by the console like an install.
+function renderMove(){
+ const bar=$('move-bar');if(!bar)return;
+ const install=state.install||{},r=state.removal||{};
+ bar.value=install.total?Math.min(1,install.done/install.total):0;
+ const label=$('move-label');label.textContent=libraryWords[(label.dataset.verb||'moving_to_')+r.destination]+(install.total?' · '+percent(install.done||0,install.total):'');
+}
+let lastBusy=false,lastMove='',lastRoom='';
 function renderLibrary(){
  const on=!!session&&!!state.library;
  $('library').hidden=!on||pane!=='library';if($('library').hidden)return;
  const game=gameId&&games.find(g=>g.id===gameId);
  $('library-list').hidden=!!game;$('game').hidden=!game;
  const r=state.removal||{};
- if(r.phase==='pending'||r.phase==='running')$('library-note').textContent=libraryWords.removing;
+ if(r.phase==='pending'||r.phase==='running')$('library-note').textContent=r.destination?libraryWords.moving:libraryWords.removing;
  if(!game)return;
  const busy=libraryBusy(),content=state.content||{},s=content.phase==='complete'&&!contentRunning?{}:content;
  const install=state.install||{},installing=s.phase==='validating';
- if(busy!==lastBusy){lastBusy=busy;renderItems();}
+ const moveKey=(r.phase==='pending'||r.phase==='running')&&r.destination?r.content:'';
+ // Free space changes as files arrive: redraw when a copy starts or stops fitting.
+ const room=(contents||[]).map(i=>(missingRoom(i,'internal')?1:0)+''+(missingRoom(i,'developer')?1:0)).join();
+ if(busy!==lastBusy||moveKey!==lastMove||room!==lastRoom){lastBusy=busy;lastMove=moveKey;lastRoom=room;renderItems();}else renderMove();
+ // Updates and DLC choose their storage like games; a pending file keeps the one it started with.
+ const pendingContent=!!content.id&&content.phase!=='complete'&&(content.tag||'')!=='save:'+gameId,dev=!!content.developer_available;
+ if(pendingContent)contentWhere=content.destination==='developer'?'developer':'internal';else if(!dev)contentWhere='internal';
+ const showWhere=kind!=='save'&&(dev||contentWhere==='developer');
+ $('content-where').hidden=$('content-where-hint').hidden=!showWhere;
+ for(const id of ['internal','developer']){const b=$('content-where-'+id);b.ariaSelected=String(contentWhere===id);b.disabled=contentRunning||pendingContent;}
+ const free=((contentWhere==='developer'?content.developer_free_bytes:content.free_bytes)||0)/1073741824;
+ $('content-where-hint').className=contentWhere==='developer'?'dev':'';
+ $('content-where-hint').innerHTML=libraryWords['where_'+contentWhere+'_hint'].replace('{free}',free.toFixed(1)+' GiB');
  $('game-remove').hidden=!game.removable;$('game-remove').disabled=busy;
  $('game-remove').textContent=armed==='game'?libraryWords.confirm:libraryWords.remove_game;
  $('game-warning').textContent=game.removable?libraryWords.warning:libraryWords.external;
@@ -719,9 +889,14 @@ function followLibrary(){
  const r=state.removal||{},s=state.content||{};
  if(removalSerial&&r.serial===removalSerial&&(r.phase==='complete'||r.phase==='failed')){
   removalSerial=0;
-  if(r.phase==='failed'){$('library-note').textContent='';$('message').textContent=libraryReason(Error(r.error));}
+  if(r.phase==='failed'){
+   $('library-note').textContent='';
+   // A move keeps its own words: "content" there means it could not move, not that it could not be deleted.
+   $('message').textContent=r.destination&&!['destination','missing','space','interrupted'].includes(r.error)?libraryWords.move_failed:libraryReason(Error(r.error));
+  }
+  else if(r.destination)$('library-note').textContent=libraryWords[(copies.has(r.serial)?'copied_':'moved_')+r.destination];
   else{
-   $('library-note').textContent=r.content?libraryWords.removed:libraryWords.removed_game;
+   $('library-note').textContent=r.content?libraryWords[unlinks.has(r.serial)?'unlinked':'removed']:libraryWords.removed_game;
    if(!r.content){gone.add(r.game);if(gameId===r.game)gameId='';renderGames();}
   }
   loadContents();render();
@@ -852,6 +1027,72 @@ $('amiibo-key-remove').addEventListener('click',async()=>{
  catch(error){$('amiibo-note').textContent=amiiboReason(error);}
  await loadAmiibo();
 });
+// Nextendo: the console waits for a sign-in it can't show. Its page opens here, and the address
+// that page ends on goes back to the console, which keeps the other half of the exchange.
+const nxWords=pt?{
+ 'nx-title':'Entre na Nextendo','nx-intro':'Seu console está esperando por você. Faça estes três passos aqui, neste celular ou computador.',
+ 'nx-s1':'Entre e aceite','nx-s1b':'A página da Nextendo abre numa nova aba. Entre nela e aceite o GrungeBOX. O GrungeBOX nunca vê sua senha.','nx-open-label':'Abrir Nextendo',
+ 'nx-s2':'Copie o endereço','nx-s2b':'Depois essa aba mostra uma página de erro: é normal. Copie o endereço completo da barra de endereços; ele começa com http://127.0.0.1/callback.',
+ 'nx-s3':'Cole aqui','nx-label':'Endereço dessa página','nx-send':'Concluir a entrada',
+ empty:'Cole o endereço primeiro.',address:'Esse não é o endereço dessa página. Copie o endereço completo, do http:// até o final.',
+ state:'Esse endereço é de uma tentativa anterior. Abra a Nextendo de novo no passo 1.',none:'O console não está mais esperando. Escolha Entrar no console de novo.',
+ denied:'Você não aceitou o GrungeBOX, então o console continua sem conta.',refused:'A Nextendo recusou a entrada. Tente de novo pelo console.',
+ done:'Pronto. Olhe o console: ele entra sozinho.',unavailable:'A entrada não está disponível no momento.'
+}:es?{
+ 'nx-title':'Inicia sesión en Nextendo','nx-intro':'Tu consola te está esperando. Haz estos tres pasos aquí, en este móvil u ordenador.',
+ 'nx-s1':'Inicia sesión y acepta','nx-s1b':'La página de Nextendo se abre en una pestaña nueva. Inicia sesión ahí y acepta a GrungeBOX. GrungeBOX nunca ve tu contraseña.','nx-open-label':'Abrir Nextendo',
+ 'nx-s2':'Copia la dirección','nx-s2b':'Después esa pestaña muestra una página de error: es normal. Copia la dirección completa de su barra de direcciones; empieza por http://127.0.0.1/callback.',
+ 'nx-s3':'Pégala aquí','nx-label':'Dirección de esa página','nx-send':'Terminar el inicio de sesión',
+ empty:'Primero pega la dirección.',address:'Esa no es la dirección de esa página. Copia la dirección completa, desde http:// hasta el final.',
+ state:'Esa dirección es de un intento anterior. Vuelve a abrir Nextendo desde el paso 1.',none:'La consola ya no está esperando. Vuelve a elegir Iniciar sesión en la consola.',
+ denied:'No aceptaste a GrungeBOX, así que la consola sigue sin sesión.',refused:'Nextendo rechazó el inicio de sesión. Vuelve a intentarlo desde la consola.',
+ done:'Listo. Mira la consola: inicia sesión sola.',unavailable:'El inicio de sesión no está disponible en este momento.'
+}:{
+ 'nx-title':'Sign in to Nextendo','nx-intro':'Your console is waiting for you. Do these three steps here, on this phone or computer.',
+ 'nx-s1':'Sign in and accept','nx-s1b':'The Nextendo page opens in a new tab. Sign in there and accept GrungeBOX. GrungeBOX never sees your password.','nx-open-label':'Open Nextendo',
+ 'nx-s2':'Copy the address','nx-s2b':'That tab then shows an error page: that is expected. Copy the whole address from its address bar; it starts with http://127.0.0.1/callback.',
+ 'nx-s3':'Paste it here','nx-label':'Address of that page','nx-send':'Finish signing in',
+ empty:'Paste the address first.',address:'That is not the address of that page. Copy the whole address, from http:// to the end.',
+ state:'That address is from an earlier attempt. Open Nextendo again from step 1.',none:'The console is no longer waiting. Choose Sign in on the console again.',
+ denied:'You did not accept GrungeBOX, so the console stays signed out.',refused:'Nextendo refused the sign-in. Try again from the console.',
+ done:'Done. Look at the console: it signs in by itself.',unavailable:'Sign-in is not available right now.'
+};
+for(const id of ['nx-title','nx-intro','nx-s1','nx-s1b','nx-open-label','nx-s2','nx-s2b','nx-s3','nx-label','nx-send'])$(id).textContent=nxWords[id];
+let nxUrl='',nxWaiting=false,nxDone=false,nxSending=false,nxOpened=false;
+function nxNote(text,problem){$('nx-note').textContent=text;$('nx-note').className=problem?'keep':'';}
+async function loadNextendo(){
+ try{nxUrl=(await(await api('/api/v1/nextendo')).json()).url||'';}
+ catch(error){nxUrl='';nxNote(nxWords[error.message]||words.interrupted,true);}
+ renderNextendo();
+}
+function renderNextendo(){
+ const waiting=!!session&&!!state.nextendo;
+ // The console just started waiting: that is what the player came here for.
+ if(waiting&&!nxWaiting){nxDone=false;nxOpened=false;nxNote('',false);$('nx-url').value='';choose(tabs,'tab-nextendo');loadNextendo();}
+ if(!waiting)nxUrl='';
+ nxWaiting=waiting;
+ const on=!!session&&(waiting||nxDone);
+ $('tab-nextendo').hidden=!on;if(!on&&!$('view-nextendo').hidden)choose(tabs,'tab-games');
+ $('nx-steps').hidden=nxDone;
+ $('nx-open').hidden=!nxUrl;if(nxUrl)$('nx-open').href=nxUrl;
+ $('nx-url').disabled=!waiting;$('nx-send').disabled=nxSending||!waiting;
+ $('nx-step-1').className=nxOpened?'done':'now';$('nx-step-2').className=$('nx-step-3').className=nxOpened?'now':'';
+}
+$('nx-open').addEventListener('click',()=>{nxOpened=true;renderNextendo();});
+$('nx-send').addEventListener('click',async()=>{
+ const url=$('nx-url').value.trim();
+ if(!url){nxNote(nxWords.empty,true);return;}
+ if(nxSending)return;nxSending=true;renderNextendo();
+ try{
+  await api('/api/v1/nextendo/callback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  nxDone=true;$('nx-url').value='';nxNote(nxWords.done,false);
+ }catch(error){
+  // A refusal ends the sign-in on the console too: say so and keep the page on it.
+  if(error.message==='denied'||error.message==='refused'){nxDone=true;$('nx-url').value='';}
+  nxNote(nxWords[error.message]||words.interrupted,true);
+ }
+ nxSending=false;renderNextendo();
+});
 $('game-back').addEventListener('click',()=>{gameId='';armed='';render();});
 $('kind-update').addEventListener('click',()=>chooseKind('update'));$('kind-dlc').addEventListener('click',()=>chooseKind('dlc'));
 $('kind-save').addEventListener('click',()=>chooseKind('save'));
@@ -883,6 +1124,7 @@ $('save-send').addEventListener('click',async()=>{
 });
 $('game-remove').addEventListener('click',()=>remove(gameId,'game'));
 $('content-files').addEventListener('change',()=>picked('content-picked','content-files'));
+for(const id of ['internal','developer'])$('content-where-'+id).addEventListener('click',()=>{if(!contentRunning){contentWhere=id;render();}});
 $('content-send').addEventListener('click',async()=>{
  if(libraryBusy()||!gameId)return;const files=Array.from($('content-files').files);if(!files.length){$('message').textContent=words.choose;return;}
  contentRunning=true;stopped=false;rates=[];$('message').textContent='';$('library-note').textContent='';const target=contentTarget();render();
@@ -895,7 +1137,7 @@ const systemWords=pt?{
  firmwareHelp:'ZIP ou arquivos NCA extraídos. A versão será verificada antes de instalar.',folder:'Ou escolha uma pasta extraída',send:'Enviar e revisar',confirm:'Confirmar instalação',cancel:'Cancelar e apagar importação',accept:'Entendo e aceito os avisos.',
  systemTitle:'Chaves e firmware',systemIntro:'Tudo é verificado antes de instalar. Os arquivos atuais ficam até você confirmar.',pick:'Selecionar arquivos',drop:'ou arraste-os para cá',
  installed:'Instalado',selected:'Selecionado',generation:'Geração das chaves (índice)',required:'Geração exigida pelo firmware',ready:'Arquivos validados. Revise as versões e confirme.',review:'Revise as versões e confirme.',
- firmware_downgrade:'O firmware selecionado é anterior ao instalado.',keys_downgrade:'As novas chaves perdem gerações disponíveis nas chaves instaladas.',keys_firmware_old:'As chaves podem não abrir o firmware instalado. Continuar pode deixá-lo inutilizável.',keys_unknown:'Não foi possível verificar a geração das chaves.',installed_unknown:'Não foi possível verificar o firmware instalado.',firmware_games_removed:'Arquivos de jogo encontrados no pacote de firmware foram deixados de fora. Só o firmware será instalado.',
+ firmware_downgrade:'O firmware selecionado é anterior ao instalado.',keys_downgrade:'As novas chaves perdem gerações disponíveis nas chaves instaladas.',keys_firmware_old:'As chaves podem não abrir o firmware instalado. Continuar pode deixá-lo inutilizável.',keys_unknown:'Não foi possível verificar a geração das chaves.',installed_unknown:'Não foi possível verificar o firmware instalado.',firmware_games_removed:'Arquivos de jogo encontrados no pacote de firmware foram deixados de fora. Só o firmware será instalado.',firmware_keys_older:'Este firmware é mais novo que suas chaves. Ele será instalado e os jogos vão rodar, mas parte do firmware não poderá ser lida até você importar chaves mais novas.',
  receiving:'Recebendo arquivos',extracting:'Extraindo ZIP',validating:'Validando arquivos',prepare_pending:'Aguardando validação',commit_pending:'Aguardando instalação',publishing:'Instalando',complete:'Instalação concluída',failed:'A importação falhou; os dados anteriores foram preservados.',idle:'Escolha arquivos para importar.',
  archive:'O ZIP está danificado ou não é compatível.',archive_unsafe:'O ZIP contém caminhos perigosos, links ou arquivos criptografados.',archive_limit:'O arquivo ultrapassa os limites de tamanho ou quantidade.',file_limit:'Quantidade de arquivos inválida.',file:'Use somente ZIP ou os arquivos correspondentes, sem misturá-los.',keys:'Arquivo de chaves inválido.',keys_header:'Falta uma header_key válida em prod.keys.',keys_limit:'Cada arquivo de chaves deve ter no máximo 4 MiB.',firmware_keys:'As chaves instaladas não conseguem ler o firmware. Importe chaves compatíveis primeiro.',firmware_keys_newer:'Este firmware é mais novo que as chaves instaladas. Importe primeiro um prod.keys de um console com este firmware ou mais recente.',firmware_incomplete:'Firmware incompleto: falta SystemVersion ou MiiEdit.',firmware_game:'Este pacote contém arquivos de jogo.',firmware_duplicate:'O pacote contém nomes ou versões duplicados.',firmware_version:'Não foi possível verificar uma versão de firmware NX válida.',confirm_warnings:'Aceite os avisos antes de instalar.',recovery:'A importação interrompida não pôde ser recuperada. Apague-a e selecione os arquivos novamente.'
 }:es?{
@@ -903,13 +1145,13 @@ const systemWords=pt?{
  firmwareHelp:'ZIP o archivos NCA extraídos. La versión se comprobará antes de instalar.',folder:'O elige una carpeta extraída',send:'Subir y revisar',confirm:'Confirmar instalación',cancel:'Cancelar y eliminar importación',accept:'Entiendo y acepto las advertencias.',
  systemTitle:'Claves y firmware',systemIntro:'Todo se comprueba antes de instalar. Tus archivos actuales se conservan hasta que confirmes.',pick:'Seleccionar archivos',drop:'o arrástralos aquí',
  installed:'Instalado',selected:'Seleccionado',generation:'Generación de claves (índice)',required:'Generación requerida por el firmware',ready:'Archivos validados. Revisa las versiones y confirma.',review:'Revisa las versiones y confirma.',
- firmware_downgrade:'El firmware seleccionado es anterior al instalado.',keys_downgrade:'Las nuevas claves pierden generaciones disponibles en las instaladas.',keys_firmware_old:'Las claves podrían no abrir el firmware instalado. Continuar puede dejarlo inutilizable.',keys_unknown:'No se pudo verificar la generación de las claves.',installed_unknown:'No se pudo verificar el firmware instalado.',firmware_games_removed:'Se quitaron archivos de juego que venían en el paquete de firmware. Solo se instalará el firmware.',
+ firmware_downgrade:'El firmware seleccionado es anterior al instalado.',keys_downgrade:'Las nuevas claves pierden generaciones disponibles en las instaladas.',keys_firmware_old:'Las claves podrían no abrir el firmware instalado. Continuar puede dejarlo inutilizable.',keys_unknown:'No se pudo verificar la generación de las claves.',installed_unknown:'No se pudo verificar el firmware instalado.',firmware_games_removed:'Se quitaron archivos de juego que venían en el paquete de firmware. Solo se instalará el firmware.',firmware_keys_older:'Este firmware es más nuevo que tus claves. Se instalará y los juegos funcionarán, pero parte del firmware no se podrá leer hasta que importes claves más nuevas.',
  receiving:'Recibiendo archivos',extracting:'Extrayendo ZIP',validating:'Validando archivos',prepare_pending:'Esperando validación',commit_pending:'Esperando instalación',publishing:'Instalando',complete:'Instalación completada',failed:'La importación falló; se conservaron los datos anteriores.',idle:'Selecciona archivos para importar.',
  archive:'El ZIP está dañado o no es compatible.',archive_unsafe:'El ZIP contiene rutas peligrosas, enlaces o archivos cifrados.',archive_limit:'El archivo supera los límites de tamaño o cantidad.',file_limit:'Cantidad de archivos no válida.',file:'Usa solo ZIP o los archivos correspondientes, sin mezclarlos.',keys:'Archivo de claves no válido.',keys_header:'Falta una header_key válida en prod.keys.',keys_limit:'Cada archivo de claves debe ocupar como máximo 4 MiB.',firmware_keys:'Las claves instaladas no pueden leer el firmware. Importa antes claves compatibles.',firmware_keys_newer:'Este firmware es más nuevo que las claves instaladas. Importa antes un prod.keys de una consola con este firmware o uno más reciente.',firmware_incomplete:'Firmware incompleto: falta SystemVersion o MiiEdit.',firmware_game:'El paquete contiene archivos de juego.',firmware_duplicate:'El paquete contiene nombres o versiones duplicados.',firmware_version:'No se pudo verificar una versión de firmware NX válida.',confirm_warnings:'Acepta las advertencias antes de instalar.',recovery:'No se pudo recuperar la importación interrumpida. Elimínala y vuelve a seleccionar los archivos.'
 }:{
  keysTitle:'Import keys',firmware:'Import firmware',keysHelp:'ZIP or prod.keys / title.keys. Maximum 4 MiB per key file.',firmwareHelp:'ZIP or extracted NCA files. The version is checked before installation.',folder:'Or choose an extracted folder',send:'Upload and review',confirm:'Confirm installation',cancel:'Cancel and discard import',accept:'I understand and accept these warnings.',
  systemTitle:'Keys and firmware',systemIntro:'Everything is checked before installing. Your current files stay until you confirm.',pick:'Choose files',drop:'or drop them here',
- installed:'Installed',selected:'Selected',generation:'Key generation (index)',required:'Firmware required generation',ready:'Files validated. Review versions and confirm.',review:'Review versions and confirm.',firmware_downgrade:'The selected firmware is older than the installed firmware.',keys_downgrade:'The new keys lose generations present in the installed keys.',keys_firmware_old:'These keys may not open the installed firmware. Continuing may make it unusable.',keys_unknown:'The key generation could not be verified.',installed_unknown:'The installed firmware could not be verified.',firmware_games_removed:'Game files found in the firmware package were left out. Only the firmware will be installed.',
+ installed:'Installed',selected:'Selected',generation:'Key generation (index)',required:'Firmware required generation',ready:'Files validated. Review versions and confirm.',review:'Review versions and confirm.',firmware_downgrade:'The selected firmware is older than the installed firmware.',keys_downgrade:'The new keys lose generations present in the installed keys.',keys_firmware_old:'These keys may not open the installed firmware. Continuing may make it unusable.',keys_unknown:'The key generation could not be verified.',installed_unknown:'The installed firmware could not be verified.',firmware_games_removed:'Game files found in the firmware package were left out. Only the firmware will be installed.',firmware_keys_older:'This firmware is newer than your keys. It will install and games will run, but part of the firmware stays unreadable until you import newer keys.',
  receiving:'Receiving files',extracting:'Extracting ZIP',validating:'Validating files',prepare_pending:'Waiting for validation',commit_pending:'Waiting for installation',publishing:'Installing',complete:'Installation complete',failed:'Import failed; previous data was preserved.',idle:'Choose files to import.',archive:'The ZIP is damaged or unsupported.',archive_unsafe:'The ZIP contains unsafe paths, links or encrypted entries.',archive_limit:'The size or file count limit was exceeded.',file_limit:'Invalid file count.',file:'Use only a ZIP or the appropriate loose files, without mixing formats.',keys:'Invalid key file.',keys_header:'A valid header_key is required in prod.keys.',keys_limit:'Each key file must be at most 4 MiB.',firmware_keys:'Installed keys cannot read this firmware. Import compatible keys first.',firmware_keys_newer:'This firmware is newer than the installed keys. Import a prod.keys from a console on this firmware or a later one first.',firmware_incomplete:'Incomplete firmware: SystemVersion or MiiEdit is missing.',firmware_game:'The package contains game files.',firmware_duplicate:'The package contains duplicate names or versions.',firmware_version:'A valid NX firmware version could not be verified.',confirm_warnings:'Accept warnings before installing.',recovery:'The interrupted import could not be recovered. Discard it and select the files again.'};
 for(const [id,text]of Object.entries({'keys-title':systemWords.keysTitle,'firmware-title':systemWords.firmware,'keys-help':systemWords.keysHelp,'firmware-help':systemWords.firmwareHelp,
  'firmware-folder-label':systemWords.folder,'keys-send':systemWords.send,'firmware-send':systemWords.send,'system-confirm':systemWords.confirm,'system-cancel':systemWords.cancel,'system-warning-label':systemWords.accept,
@@ -1114,4 +1356,30 @@ $('update-skip').addEventListener('click',()=>{updateDismissed=true;renderUpdate
 $('update-banner-open').addEventListener('click',()=>{updateDismissed=false;renderUpdate();scrollTo(0,0);});
 $('update-reconnect').addEventListener('click',()=>location.reload());
 </script></body></html>)HTML";
+
+/// Stands in the page for its own version until it is served.
+inline constexpr std::string_view PageVersionMark = "@@PAGE_VERSION@@";
+/// A hash of the page text: it changes only when the page does, not with every app version.
+inline const std::string& PageVersion() {
+    static const std::string version = [] {
+        std::uint64_t hash = 14695981039346656037ULL; // FNV-1a
+        for (const unsigned char c : Page) { hash ^= c; hash *= 1099511628211ULL; }
+        constexpr char hex[] = "0123456789abcdef";
+        std::string text(16, '0');
+        for (int i = 15; i >= 0; --i, hash >>= 4) text[static_cast<std::size_t>(i)] = hex[hash & 15];
+        return text;
+    }();
+    return version;
+}
+/// The page as served: it carries its version so a tab left open on an older one, still
+/// polling a newer console, can notice and reload itself.
+inline const std::string& ServedPage() {
+    static const std::string page = [] {
+        std::string text{Page};
+        if (const auto at = text.find(PageVersionMark); at != std::string::npos)
+            text.replace(at, PageVersionMark.size(), PageVersion());
+        return text;
+    }();
+    return page;
+}
 }

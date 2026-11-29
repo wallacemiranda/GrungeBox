@@ -50,6 +50,8 @@ void AstcMaskSwizzle(VideoCommon::AstcMask mask,
                      std::array<Tegra::Texture::SwizzleSource, 4>& swizzle);
 FormatInfo NativeFormat(PixelFormat format);
 std::optional<FormatInfo> DecodedBcFormat(PixelFormat format);
+/// DecodedBcFormat for an image of this type (unsigned BC6H volumes are R11G11B10).
+std::optional<FormatInfo> DecodedBcFormat(PixelFormat format, ImageType type);
 /// Whether d3d12_bcn_decoder.comp decodes this guest format (BC1-5, BC7).
 bool CanDecodeBcnOnGpu(PixelFormat format);
 D3D12_RESOURCE_DIMENSION Dimension(ImageType type);
@@ -135,12 +137,16 @@ inline bool logged_view_family = false;
 /// Sampler keys for SamplerHeap; 0 is the presenter's linear sampler.
 inline std::atomic<u64> next_sampler_key{1};
 inline std::atomic<bool> decode_bc_arrays{true};
+inline std::atomic<u8> decode_bc_3d{0};
 inline std::atomic<bool> gpu_astc_decode{true};
 inline std::atomic<bool> gpu_bc_decode{true};
 inline std::atomic<bool> gpu_unswizzle{true};
 inline std::atomic<u64> heap_compaction_budget{0};
 inline std::atomic<u64> heap_compaction_moved{0};
 inline std::atomic<u64> heap_compaction_bytes{0};
+inline std::atomic<bool> array_own_memory{false};
+inline std::atomic<bool> array_rewrite{false};
+inline std::atomic<u32> array_rewrite_generation{0}; ///< bumped when rewrite turns on
 inline std::atomic<bool> astc_drop_top_level{false};
 inline std::atomic<int> gpu_astc_verify{0}; ///< GPU ASTC uploads left to check against the CPU
 inline std::atomic<bool> gpu_astc_sync{false};

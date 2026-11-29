@@ -27,7 +27,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
+#include <fmt/format.h>
 #include <winrt/base.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Storage.h>
@@ -42,11 +44,16 @@
 #include "core/arm/jit_prewarm.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
+#include "core/file_sys/control_metadata.h"
+#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/kernel/guest_probe.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/memory.h"
+#include "core/memory/cheat_engine.h"
 #include "core/hle/kernel/svc/svc_debug_string.h" // Kernel::Svc::SetDebugStringObserver
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
@@ -70,11 +77,13 @@
 #include "jadyx/app/boot_session.h"
 #include "jadyx/app/boot_settings.h"
 #include "jadyx/app/boot_state.h"
+#include "jadyx/app/freeze_watch.h"
 #include "jadyx/app/headless_emu_window.h"
 #include "jadyx/app/prewarm_budget.h"
 #include "jadyx/app/session_memory.h"
 #include "jadyx/app/session_menu.h"
 #include "jadyx/content/content_service.h"
+#include "jadyx/game/motion_view.h"
 #include "jadyx/game/uwp_software_keyboard.h"
 #include "jadyx/i18n/localization.h"
 #include "jadyx/input/uwp_input.h"
@@ -86,6 +95,11 @@
 #include "jadyx/pulse/pulse_sessions.h"
 #include "jadyx/pulse/pulse_store_gate.h"
 #include "jadyx/settings/uwp_system_settings.h"
+#include "jadyx/network/error_report.h"
+#include "jadyx/network/nextendo/bcat_sync.h"
+#include "jadyx/network/nextendo/service.h"
+#include "jadyx/network/online_rooms.h"
+#include "jadyx/settings/nextendo_page.h"
 #include "jadyx/storage/network_import_gate.h"
 #include "jadyx/storage/utf8.h"
 #include "jadyx/storage/uwp_file_manager.h"
@@ -105,19 +119,41 @@ namespace {
 // library applet so AM hands it the input it would get from a game.
 constexpr u64 mii_edit_program_id = static_cast<u64>(Service::AM::AppletProgramId::MiiEdit);
 
+/// GameSession::Run's status when the game asked to start one of its programs (ExecuteProgram,
+/// RestartProgram): RunHeadlessBoot boots it on a fresh System. Never leaves RunHeadlessBoot.
+constexpr int PROGRAM_CHANGE = 21;
+
+/// What a game hands the program it starts: which one, and from where.
+struct ProgramChange {
+    std::size_t program_index{};
+    /// The program that asked, as Qt passes it: the loader picks the next one by its title.
+    u64 previous_program_id{};
+    /// The launch's missing-content allowance; the library grants it once per launch.
+    bool allow_missing{};
+    /// The data the game left for the next program (PushToUserChannel / the launch parameter).
+    std::vector<std::vector<u8>> user_channel;
+};
+
 /// One game on a built System: finds its content, loads it, runs it and shuts it down. Declared in
 /// the order the session needs things torn down: last first.
 class GameSession {
 public:
     GameSession(Core::System& system_, HeadlessEmuWindow& emu_window_, GamepadInput& input_,
                 std::string& nro_path_, const BootSurface& surface_,
-                const BootConfig& config_, bool mii_editor_)
+                const BootConfig& config_, bool mii_editor_,
+                const ProgramChange* started_by_ = nullptr)
         : system{system_}, emu_window{emu_window_}, input{input_}, nro_path{nro_path_},
-          surface{surface_}, config{config_}, mii_editor{mii_editor_},
+          surface{surface_}, config{config_}, mii_editor{mii_editor_}, started_by{started_by_},
           boot_screen{config_.play && surface_.core_window != nullptr && !config_.null_renderer} {}
 
-    /// A process exit-style status.
+    /// A process exit-style status, or PROGRAM_CHANGE with NextProgram() set.
     int Run();
+    /// The program the game asked for, once Run returned PROGRAM_CHANGE.
+    ProgramChange NextProgram() const {
+        return {.program_index = static_cast<std::size_t>(requested_program.load()),
+                .previous_program_id = program_id,
+                .allow_missing = allow_missing};
+    }
 
 private:
     void Shutdown();
@@ -131,6 +167,10 @@ private:
     void StartGuest();
     int RunGpuFailureProbe();
     void FinishPrewarmBudget(u32 tick);
+    /// Tells Nextendo a game starts; the advice to show the player, or empty.
+    std::wstring StartNextendo();
+    /// Nextendo is chosen and the game sees a network: its BCAT package, before guest code runs.
+    void SyncNextendoBcat();
     int PlayLoop();
     int TimedRun();
     int WaitForSentinels();
@@ -142,6 +182,8 @@ private:
     const BootSurface& surface;
     const BootConfig& config;
     const bool mii_editor;
+    // Set when the game started this program from another one (RunHeadlessBoot's loop).
+    const ProgramChange* const started_by;
     // Played by hand: the launch splash stays up from the library's exit to the game's first
     // frame. The renderer takes the window from the frontend's splash, then draws it itself until
     // the guest is about to run.
@@ -162,6 +204,10 @@ private:
     Content::LaunchResolution content;
     Service::AM::FrontendAppletParameters load_parameters;
     std::atomic<bool> guest_exited{false};
+    // The program index the game asked to start, -1 until it does. Set from a guest service
+    // thread; the play loop ends the session for it.
+    std::atomic<s64> requested_program{-1};
+    bool allow_missing = false;
     std::optional<Common::Pulse::Identity> pulse_identity;
     bool gpu_started = false, resumed = false;
     std::mutex live_mutex;
@@ -169,6 +215,7 @@ private:
     std::atomic<bool> jit_alive{false};
     std::atomic<bool> gfx_done{false};
     u64 program_id{};
+    bool nextendo_playing{}; ///< GameStarted was sent; Shutdown sends GameEnded.
     PrewarmBudget prewarm_budget;
 };
 
@@ -187,6 +234,7 @@ int GameSession::Run() {
 
 // Stops what runs over the System, then the guest. Every way out of a session that got this far.
 void GameSession::Shutdown() {
+    if (std::exchange(nextendo_playing, false)) Network::Nextendo::GameEnded();
     memory.reset();
     pulse_screen.reset();
     launch_screen.reset();
@@ -213,6 +261,7 @@ void GameSession::Shutdown() {
     if (config.gpu_failure_probe) WriteDiag("GPU recovery shutdown: HID unload");
     system.HIDCore().UnloadInputDevices();
     Common::BugTracker::RequestFlush(); // this game's summary, before the next one starts
+    Jadyx::ErrorReport::GameEnded();     // its bugs go to the collector in the background
     WriteDiag("step: shutdown complete");
 }
 
@@ -226,7 +275,9 @@ std::optional<int> GameSession::PrepareContent() {
                                    &manual_provider);
     system.SetFilesystem(MakeUwpFilesystem());
     system.GetFileSystemController().CreateFactories(*system.GetFilesystem());
-    system.GetUserChannel().clear();
+    // A program the game started gets what the game left for it; a launch from the library, nothing.
+    if (started_by) system.GetUserChannel() = started_by->user_channel;
+    else system.GetUserChannel().clear();
     // Before Load: games read the profile name when they start.
     if (ApplyUserName(system.GetProfileManager(), LoadSystemSettings().user_name)) {
         WriteDiag("step: profile name from Settings > System");
@@ -254,9 +305,10 @@ std::optional<int> GameSession::PrepareContent() {
         file != nullptr && manual_provider.AddEntriesFromContainer(file)) {
         WriteDiag("step: game contents registered");
     }
+    allow_missing = started_by ? started_by->allow_missing : Content::ConsumeAllowMissing(nro_path);
     content = mii_editor ? Content::LaunchResolution{} :
         Content::ResolveLaunchContent(*system.GetFilesystem(), nro_path, manual_provider,
-                                      Content::ConsumeAllowMissing(nro_path));
+                                      allow_missing);
     if (content.error != Content::Error::None) {
         WriteDiag("content: launch blocked error=" + std::to_string(static_cast<int>(content.error)));
         Shutdown(); return 16;
@@ -291,15 +343,42 @@ std::optional<int> GameSession::LoadGuest() {
         Service::AM::FrontendAppletParameters{
             .applet_id = Service::AM::AppletId::Application,
         };
+    // A program the game started, as Qt's OnExecuteProgram: launched by the application, so AM
+    // hands it the user channel, and found by the asking program's title.
+    if (started_by) {
+        load_parameters.launch_type = Service::AM::LaunchType::ApplicationInitiated;
+        load_parameters.program_index = static_cast<s32>(started_by->program_index);
+        const u64 previous = started_by->previous_program_id;
+        if (previous > static_cast<u64>(Service::AM::AppletProgramId::MaxProgramId)) {
+            load_parameters.program_id = previous;
+            load_parameters.previous_program_index =
+                static_cast<s32>(previous - FileSys::GetBaseTitleID(previous));
+        }
+        WriteDiag("step: program " + std::to_string(started_by->program_index) +
+                  " started by the game, " + std::to_string(started_by->user_channel.size()) +
+                  " user channel entries");
+    }
     // A guest that ends on its own (the Mii editor when the player is done) goes back to the
     // library; the play loop sees this between frames.
     system.RegisterExitCallback([this] { guest_exited.store(true); });
     // Run with no caller, the editor ends by asking to return to the main program
-    // (ILibraryAppletSelfAccessor::ExitProcessAndReturn); here that is the library.
+    // (ILibraryAppletSelfAccessor::ExitProcessAndReturn); here that is the library. A game asking
+    // for one of its programs (a chapter, a restart) gets it on a fresh System.
     if (mii_editor)
         system.RegisterExecuteProgramCallback([this](std::size_t) { guest_exited.store(true); });
+    else
+        system.RegisterExecuteProgramCallback([this](std::size_t index) {
+            requested_program.store(static_cast<s64>(index));
+        });
     // Pulse: the identity this boot would save under, and the session it resumes if one matches.
-    if (config.pulse_sessions && PulseSessions::Enabled() && !mii_editor) {
+    // Not in a multiplayer room, nor on Nextendo: a resumed snapshot would bring back a session the
+    // room (or the server) never saw.
+    // Not for a program the game started: a resume would replace it with the kept one, and a
+    // session kept from a program other than the first would resume into the wrong program.
+    const bool started_other_program = started_by && started_by->program_index != 0;
+    const bool online_play = Online::InRoom() || Network::Nextendo::ServicePreferences().use_nextendo;
+    if (config.pulse_sessions && PulseSessions::Enabled() && !mii_editor && !online_play &&
+        !started_other_program) {
         try {
             const auto file = system.GetFilesystem()->OpenFile(nro_path, FileSys::OpenMode::Read);
             const auto user = system.GetProfileManager().GetUser(0);
@@ -311,13 +390,17 @@ std::optional<int> GameSession::LoadGuest() {
         } catch (const std::exception& e) {
             WritePulseLog(std::string("no identity: ") + e.what());
         }
+    } else if (config.pulse_sessions && online_play) {
+        WritePulseLog(Online::InRoom() ? "in a multiplayer room: no resume and no save this boot"
+                                       : "on Nextendo: no resume and no save this boot");
     }
     if (boot_screen) {
         D3D12::SetWindowHandoff(ReleaseLaunchSplash);
         D3D12::SetBootScreen(DrawLaunchSplash);
     }
     Core::SystemResultStatus load_result{Core::SystemResultStatus::ErrorNotInitialized};
-    if (pulse_identity && config.pulse_resume && PulseSessions::CanResume(*pulse_identity)) {
+    if (pulse_identity && config.pulse_resume && !started_by &&
+        PulseSessions::CanResume(*pulse_identity)) {
         WritePulseLog("resuming the kept session | " + MemoryReport());
         const auto resume_start = std::chrono::steady_clock::now();
         bool loaded = false;
@@ -382,9 +465,18 @@ std::optional<int> GameSession::LoadGuest() {
     }
     ApplyGameLanguage(system);
     if (config.bug_tracker) {
+        const u64 id = system.GetApplicationProcessProgramID();
         std::string title;
         void(system.GetAppLoader().ReadTitle(title));
-        Common::BugTracker::SetTitle(system.GetApplicationProcessProgramID(), std::move(title));
+        Common::BugTracker::SetTitle(id, title);
+        // The version with the update applied, as the player sees it.
+        std::string version;
+        const FileSys::PatchManager patches{FileSys::GetBaseTitleID(id), system.GetFileSystemController(),
+                                            system.GetContentProvider()};
+        if (const auto control = patches.GetControlMetadata(); control.first) {
+            version = control.first->GetVersionString();
+        }
+        Jadyx::ErrorReport::GameStarted(id, std::move(title), std::move(version));
     }
     return std::nullopt;
 }
@@ -436,13 +528,31 @@ void GameSession::StartGpu() {
 void GameSession::PrepareGame() {
     program_id = system.GetApplicationProcessProgramID();
     ApplyGameGraphics(system, config, LoadGameGraphics(program_id));
+    // The game's own controller style replaces Settings' one boot applied, before any guest code.
+    const GameControllerBasics basics = LoadGameControllerBasics(program_id);
+    input.SetGameControllerBasics(basics, false);
+    if (basics.style && *basics.style != input.Options().style) {
+        ApplyControllerStyleSettings(*basics.style);
+        system.HIDCore().ReloadInputDevices();
+    }
     input.SetGameRightStick(LoadGameRightStick(program_id));
+    input.SetMotion(LoadGameMotion(program_id));
+    input.SetGameRumble(LoadGameRumble(program_id));
     // The game's own offline mode over Settings > System's, before any guest code runs; boot.cfg's
     // airplane=1 wins over both.
     if (const auto offline = LoadGameOfflineMode(program_id); offline && !config.airplane_mode)
         Settings::values.airplane_mode.SetValue(*offline);
+    // In a multiplayer room, or on Nextendo, the game must see a network: it is how it reaches
+    // the others.
+    const bool online_play = Online::InRoom() || Network::Nextendo::ServicePreferences().use_nextendo;
+    if (online_play && !config.airplane_mode && Settings::values.airplane_mode.GetValue()) {
+        Settings::values.airplane_mode.SetValue(false);
+        WriteDiag(Online::InRoom() ? "network: in a multiplayer room, offline mode is off for this game"
+                                   : "network: on Nextendo, offline mode is off for this game");
+    }
     WriteDiag(Settings::values.airplane_mode.GetValue() ? "network: offline mode, the game sees no internet"
                                                         : "network: the game sees the internet");
+    SyncNextendoBcat();
     prewarm_budget = PrewarmBudget{LoadPrewarmStep(program_id)};
     if (config.jit_prewarm != BootConfig::JitPrewarm::Off) {
         // All guest cores are still stopped. Each owns a separate JIT; never
@@ -536,6 +646,48 @@ void GameSession::FinishPrewarmBudget(u32 tick) {
     }
 }
 
+void GameSession::SyncNextendoBcat() {
+    namespace Nx = Network::Nextendo;
+    if (mii_editor || program_id == 0 || Settings::values.airplane_mode.GetValue() ||
+        !Nx::ServicePreferences().use_nextendo)
+        return;
+    const u64 title_id = FileSys::GetBaseTitleID(program_id);
+    // The folder the emulated bcat services serve (BISFactory::GetBCATDirectory).
+    const auto cache = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) / "system" / "save" /
+                       "bcat" / fmt::format("{:016X}", title_id);
+    const auto result = Nx::SyncBcat(title_id, cache, std::chrono::seconds{12});
+    WriteDiag(std::string{"nextendo: BCAT "} + Nx::BcatSyncName(result.outcome) + " (" +
+              result.detail + ")");
+}
+
+std::wstring GameSession::StartNextendo() {
+    namespace Nx = Network::Nextendo;
+    const u64 title_id = FileSys::GetBaseTitleID(program_id);
+    // The name and version with the update applied, as the catalog lists them.
+    std::string name;
+    std::string version;
+    const FileSys::PatchManager patches{title_id, system.GetFileSystemController(), system.GetContentProvider()};
+    if (const auto control = patches.GetControlMetadata(); control.first) {
+        name = control.first->GetApplicationName();
+        version = control.first->GetVersionString();
+    }
+    if (name.empty()) void(system.GetAppLoader().ReadTitle(name));
+    Nx::GameStarted(title_id, name);
+    nextendo_playing = true;
+    // Nextendo is the chosen network: the cheats the game booted with stop (the menu offers none).
+    if (Nx::ServicePreferences().use_nextendo) {
+        if (auto* engine = system.GetCheatEngine()) {
+            engine->Reload({});
+            WriteDiag("nextendo: cheats off while Nextendo is chosen");
+        }
+    }
+    const auto check = Nx::CheckGame(title_id, version);
+    const auto text = LaunchAdviceText(check.advice);
+    if (text == I18n::Text::Count) return {};
+    WriteDiag("nextendo: launch advice " + std::to_string(static_cast<int>(check.advice)));
+    return I18n::Format(text, {Utf8ToUtf16(check.recommended_version), Utf8ToUtf16(version)});
+}
+
 int GameSession::PlayLoop() {
     // Played by hand: the guest runs until the app is closed from the console, which ends the
     // process. The diag keeps a heartbeat of how long it ran and how much memory it used.
@@ -548,13 +700,45 @@ int GameSession::PlayLoop() {
     if (!mii_editor) play_session.emplace(nro_path, program_id);
     SessionMenu menu{{system, input, emu_window, config, surface, pulse_screen, launch_screen,
                       pulse_identity, keyboard_applet, program_id, mii_editor}};
+    // Nextendo: presence says what is played, and the catalog's word on this game (a version it
+    // does not accept, a game it does not serve) shows once the game draws, past the splash.
+    std::wstring nextendo_notice;
+    if (!mii_editor && program_id != 0) nextendo_notice = StartNextendo();
+    constexpr u32 NextendoNoticeTick = 400; // 8 s
     constexpr auto TICK = std::chrono::milliseconds(20);
     memory.emplace(system, config, program_id, prewarm_budget);
     // Pulse: after a resume the presented frames are logged each second for 30 s, so a guest
     // that freezes shows when it stopped.
     u64 resume_frames = 0;
+    // Report 0 and 2 of a freeze also list what each guest core runs and every guest thread.
+    FreezeWatch freeze_watch{[&system = system] {
+        return Kernel::GuestProbe::Report(system.Kernel(), 3, std::chrono::milliseconds{300});
+    }};
+    // The motion view (motion_view.h): redrawn every other tick while the emulated gyro is on,
+    // removed once when it turns off or hides. Posted from here only, so never after Shutdown.
+    bool motion_view_shown = false;
+    const auto play_start = std::chrono::steady_clock::now();
     for (u32 tick = 1;; ++tick) {
         std::this_thread::sleep_for(TICK);
+        if (tick == NextendoNoticeTick && !nextendo_notice.empty())
+            menu.ShowNotice(L"NEXTENDO", std::move(nextendo_notice), std::chrono::seconds{8});
+        if (tick % 2 == 0) {
+            const MotionViewState view = input.MotionView();
+            constexpr u32 MovingLingerMs = 2500;
+            const bool visible = view.mode != MotionMode::Off && view.view != MotionViewMode::Hidden &&
+                                 (view.view != MotionViewMode::Moving || view.still_ms < MovingLingerMs);
+            if (visible) {
+                const float seconds =
+                    std::chrono::duration<float>(std::chrono::steady_clock::now() - play_start).count();
+                D3D12::PostGameMotionView(system.Renderer(),
+                                          DrawMotionView(view, D3D12::GameMenuScreenSize(system.Renderer()), seconds));
+                motion_view_shown = true;
+            } else if (motion_view_shown) {
+                D3D12::PostGameMotionView(system.Renderer(), std::nullopt);
+                motion_view_shown = false;
+            }
+        }
+        freeze_watch.Tick(menu.IsOpen() || system.IsPaused());
         if (play_session) play_session->Tick(!menu.IsOpen());
         memory->Tick(tick, menu.IsOpen());
         if (ConsumeStorageReadFailure()) {
@@ -599,6 +783,13 @@ int GameSession::PlayLoop() {
             Shutdown();
             LOG_INFO(Frontend, "Headless boot: session closed with Q.");
             return 0;
+        }
+        if (const s64 next = requested_program.load(); next >= 0) {
+            WriteDiag("step: the game asked for its program " + std::to_string(next) + " after " +
+                      std::to_string(tick / 50) + " s; starting it | " + MemoryReport());
+            FinishPrewarmBudget(tick);
+            Shutdown();
+            return PROGRAM_CHANGE;
         }
         if (guest_exited.load()) {
             WriteDiag("step: the guest exited after " + std::to_string(tick / 50) +
@@ -703,9 +894,9 @@ int RunHeadlessBoot(const std::string& launch_path, const BootSurface& surface,
     struct OverlayRestore {
         bool active;
         ~OverlayRestore() {
-            if (active)
-                VideoCore::performance_overlay_enabled.store(LoadSystemSettings().show_performance_stats,
-                                                             std::memory_order_relaxed);
+            if (!active) return;
+            const auto settings = LoadSystemSettings();
+            PublishStatsOverlay(settings.show_performance_stats, settings.stats);
         }
     } overlay_restore{mii_editor};
     if (!config.log_filter.empty()) {
@@ -745,29 +936,42 @@ int RunHeadlessBoot(const std::string& launch_path, const BootSurface& surface,
                                        .diag = [](const std::string& line) { WriteDiag(line); }});
     }
 
-    Core::System system{};
-    g_gpu_command_failed.store(false, std::memory_order_release);
-    VideoCommon::GPUThread::SetExceptionObserver([](const char* message) {
-        // Logged here, on the GPU thread: tells a stuck recovery apart from a GPU thread that
-        // never got to report its failure.
-        if (!g_gpu_command_failed.exchange(true, std::memory_order_acq_rel)) {
-            WriteDiag(std::string("GPU thread reported a failure: ") + message);
-        }
-    });
-    WriteDiag("step: Core::System constructed");
-    system.Initialize();
-    WriteDiag("step: system.Initialize() done");
-    system.ApplySettings();
-    WriteDiag("step: system.ApplySettings() done");
+    // A game that starts another of its programs (or restarts itself) gets it on a fresh System,
+    // as each library launch does, with the data it left for it.
+    std::optional<ProgramChange> program_change;
+    for (;;) {
+        Core::System system{};
+        g_gpu_command_failed.store(false, std::memory_order_release);
+        VideoCommon::GPUThread::SetExceptionObserver([](const char* message) {
+            // Logged here, on the GPU thread: tells a stuck recovery apart from a GPU thread that
+            // never got to report its failure.
+            if (!g_gpu_command_failed.exchange(true, std::memory_order_acq_rel)) {
+                WriteDiag(std::string("GPU thread reported a failure: ") + message);
+            }
+        });
+        WriteDiag("step: Core::System constructed");
+        system.Initialize();
+        WriteDiag("step: system.Initialize() done");
+        system.ApplySettings();
+        WriteDiag("step: system.ApplySettings() done");
 
-    HeadlessEmuWindow emu_window{surface.core_window, surface.width, surface.height};
+        HeadlessEmuWindow emu_window{surface.core_window, surface.width, surface.height};
 
-    // Before Load, so HID starts with player 1 connected and bound to the gamepad engine.
-    GamepadInput input{config.input_script};
-    system.HIDCore().ReloadInputDevices();
+        // Before Load, so HID starts with player 1 connected and bound to the gamepad engine.
+        GamepadInput input{config.input_script};
+        system.HIDCore().ReloadInputDevices();
 
-    GameSession session{system, emu_window, input, nro_path, surface, config, mii_editor};
-    return session.Run();
+        // The library's splash is gone: the renderer's own one covers the next program's load.
+        if (program_change) SetLaunchStep(LaunchStep::Loading);
+        GameSession session{system,     emu_window, input,
+                            nro_path,   surface,    config,
+                            mii_editor, program_change ? &*program_change : nullptr};
+        const int status = session.Run();
+        if (status != PROGRAM_CHANGE) return status;
+        program_change = session.NextProgram();
+        // Shutdown keeps it: the AM hands it to the next program at Load.
+        program_change->user_channel = std::move(system.GetUserChannel());
+    }
 }
 
 } // namespace Jadyx

@@ -50,6 +50,8 @@
 #include "jadyx/input/uwp_input.h"
 #include "jadyx/library/game_library.h"
 #include "jadyx/library/uwp_library.h"
+#include "jadyx/network/error_report.h"
+#include "jadyx/network/nextendo/service.h"
 #include "jadyx/pulse/pulse_sessions.h"
 #include "jadyx/settings/uwp_system_settings.h"
 #include "jadyx/storage/storage_path.h"
@@ -72,6 +74,9 @@ struct LaunchConfig {
     bool output_1080p = false;
     std::optional<Jadyx::Upscaling> upscaling;
     std::optional<bool> frame_gen;
+    /// debug_layer=1 or dred=1: the renderer turns D3D12 diagnostics on when it creates its
+    /// device, and doing that while the splash's device is alive removes both devices.
+    bool d3d12_diagnostics = false;
 };
 
 /// What one session runs and where it presents.
@@ -183,6 +188,7 @@ LaunchConfig ReadLaunchConfig(const std::filesystem::path& install) {
         else if (line == "frame_gen=off") cfg.frame_gen = false;
         else if (line == "frame_gen=auto" || line == "frame_gen=30" || line == "frame_gen=60")
             cfg.frame_gen = true;
+        else if (line == "debug_layer=1" || line == "dred=1") cfg.d3d12_diagnostics = true;
     }
     return cfg;
 }
@@ -280,8 +286,13 @@ bool ChooseLaunch(const Jadyx::BootSurface& surface, u32 session, std::string& l
             }
             WriteDiag("library: selected " + *choice.library_game);
             library_error.clear();
-            // The window is never left blank while the game loads.
-            Jadyx::ShowLaunchSplash(surface.core_window, surface.width, surface.height);
+            // The window is never left blank while the game loads. Diagnostic sessions skip it:
+            // enabling the debug layer or DRED with its device alive gets every device removed.
+            if (cfg.d3d12_diagnostics) {
+                WriteDiag("launch splash skipped: D3D12 diagnostics in boot.cfg");
+            } else {
+                Jadyx::ShowLaunchSplash(surface.core_window, surface.width, surface.height);
+            }
         }
 
         choice.game_surface = ChooseGameSurface(surface, library_surface, cfg, choice.library_program_id, session);
@@ -540,6 +551,13 @@ struct BootView : implements<BootView, IFrameworkViewSource, IFrameworkView> {
         }
 
         const Jadyx::BootSurface surface = ReadWindowSurface(m_window);
+        // Nextendo's account keeps itself signed in in the background; it stops with the app.
+        Jadyx::Network::Nextendo::StartWorker();
+        // Reports of earlier sessions: a game closed by force, or a send that failed.
+        Jadyx::ErrorReport::SendLeftovers();
+        struct NextendoStop {
+            ~NextendoStop() { Jadyx::Network::Nextendo::StopWorker(); }
+        } nextendo_stop;
 
         // "Back to the library" in the in-game menu shuts the game down inside this process and
         // comes back here: restarting the app is slow and awkward on the console.
@@ -557,6 +575,8 @@ struct BootView : implements<BootView, IFrameworkViewSource, IFrameworkView> {
             worker.join();
             // Still up when the boot ended before its renderer took the window; the library needs it.
             Jadyx::ReleaseLaunchSplash();
+            // DXGI unbinds the splash's swapchain from the window through this thread's events.
+            window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
             if (choice.show_library) {
                 if (auto notice = LibraryNotice(boot_status.load())) {
                     library_error = std::move(*notice);

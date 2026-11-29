@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 #include <variant>
@@ -26,6 +28,8 @@ class Socket;
 } // namespace Network
 
 namespace Service::Sockets {
+
+struct UdpTraffic;
 
 class BSD_USA final : public ServiceFramework<BSD_USA> {
 public:
@@ -54,6 +58,14 @@ private:
         std::shared_ptr<Network::SocketBase> socket;
         s32 flags = 0;
         bool is_connection_based = false;
+        // Socket type the guest asked for (SO_TYPE); Unspecified for eventfds.
+        Type type = Type::Unspecified;
+        // TCP_NODELAY as the guest set it; read back by clients that verify the option.
+        bool tcp_nodelay = false;
+        // SOL_SOCKET u32 options as the guest set them, echoed by getsockopt.
+        std::map<u32, u32> socket_options;
+        // Datagram counters for UDP sockets (null otherwise); shared by duplicated descriptors.
+        std::shared_ptr<UdpTraffic> udp;
     };
 
     struct PollWork {
@@ -154,6 +166,8 @@ private:
     void Send(HLERequestContext& ctx);
     void SendTo(HLERequestContext& ctx);
     void Write(HLERequestContext& ctx);
+    void SendMMsg(HLERequestContext& ctx);
+    void RecvMMsg(HLERequestContext& ctx);
     void Read(HLERequestContext& ctx);
     void Close(HLERequestContext& ctx);
     void DuplicateSocket(HLERequestContext& ctx);
@@ -187,6 +201,9 @@ private:
     void BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) const noexcept;
 
     static inline std::array<std::optional<FileDescriptor>, MAX_FD> file_descriptors{};
+    /// Guards changes to file_descriptors against the room's network thread, which reads them
+    /// in OnProxyPacketReceived. Only that thread's reads and the service's writes take it.
+    static inline std::mutex file_descriptors_mutex;
 
     /// Callback to parse and handle a received wifi packet.
     void OnProxyPacketReceived(const Network::ProxyPacket& packet);

@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include <d3d12.h>
@@ -135,6 +136,9 @@ using AppMemoryQuery = bool (*)(u64& used, u64& limit);
 /// Set by the frontend before the renderer is created; makes the caches' memory usage count the
 /// whole app (see Device::CacheMemoryUsage).
 void SetAppMemoryQuery(AppMemoryQuery query);
+/// The app's memory in use and its limit through the frontend's query; false when none is set or
+/// it fails.
+bool QueryAppMemory(u64& used, u64& limit);
 /// The GPU's local memory in use and its budget at the caches' last pressure query (DXGI);
 /// false before the first one.
 bool LastGpuMemory(u64& used, u64& budget);
@@ -244,6 +248,8 @@ private:
     bool unaligned_block_textures{};
     ComPtr<ID3D12InfoQueue> info_queue; ///< debug layer only
     u32 debug_messages_logged{};
+    /// Debug layer messages seen per ID: one repeated message must not use up the limit.
+    std::unordered_map<u32, u64> debug_message_counts;
     u64 null_rtv_format_reports{};
     std::atomic_flag removal_reported;
     ComPtr<ID3D12CommandQueue> queue;

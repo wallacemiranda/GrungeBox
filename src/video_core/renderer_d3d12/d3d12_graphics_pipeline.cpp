@@ -22,13 +22,17 @@
 #include "common/cityhash.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/stall_watch.h"
+#include "common/thread_cpu_time.h"
 #include "video_core/diagnostics/full_capture.h"
 #include "video_core/gpu_thread.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "video_core/frame_trace.h"
+#include "video_core/geometry_hunt.h"
 #include "video_core/memory_manager.h"
 #include "video_core/perf_counters.h"
+#include "video_core/renderer_d3d12/d3d12_async_pipelines.h"
 #include "video_core/renderer_d3d12/d3d12_barrier_batch.h"
 #include "video_core/renderer_d3d12/d3d12_descriptor_heap.h"
 #include "video_core/renderer_d3d12/d3d12_render_corrections.h"
@@ -73,6 +77,63 @@ std::atomic<u64> dxil_released_bytes{};
 std::atomic<u64> dxil_reloaded{};
 std::atomic<u64> dxil_reload_failed{};
 
+/// Driver PSO creations running now, for the slow PSO line.
+std::atomic<u32> pso_creates_in_flight{};
+std::atomic<u64> builder_boosts{};
+std::atomic<u64> builder_lends{};
+
+/// Windows priority of a build priority level (SetPipelineBuildPriority).
+int OsBuildPriority(u32 level) {
+    switch (level) {
+    case 0:
+        return THREAD_PRIORITY_BELOW_NORMAL;
+    case 1:
+        return THREAD_PRIORITY_NORMAL;
+    case 2:
+        return THREAD_PRIORITY_ABOVE_NORMAL;
+    case 3:
+        return THREAD_PRIORITY_HIGHEST;
+    default:
+        return THREAD_PRIORITY_TIME_CRITICAL;
+    }
+}
+
+/// A real handle to the calling thread that other threads can raise, made once per thread and
+/// never closed: build threads live as long as the pipelines that hold it.
+HANDLE BuildThreadHandle() {
+    thread_local HANDLE handle = [] {
+        HANDLE dup = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
+                             THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                             FALSE, 0)) {
+            return static_cast<HANDLE>(nullptr);
+        }
+        return dup;
+    }();
+    return handle;
+}
+
+/// The CPU sets a thread was placed on (cpu_pin), empty when it may run anywhere.
+std::vector<ULONG> ThreadCpuSets(HANDLE thread) {
+    std::vector<ULONG> sets(64);
+    ULONG count{};
+    if (!GetThreadSelectedCpuSets(thread, sets.data(), static_cast<ULONG>(sets.size()), &count)) {
+        return {};
+    }
+    sets.resize(count);
+    return sets;
+}
+
+/// Puts the calling build thread back on its own CPU sets after a waiter lent it its own.
+void RestoreBuildCpuSets() {
+    thread_local const std::vector<ULONG> home = ThreadCpuSets(GetCurrentThread());
+    const HANDLE self = GetCurrentThread();
+    if (ThreadCpuSets(self) != home) {
+        SetThreadSelectedCpuSets(self, home.empty() ? nullptr : home.data(),
+                                 static_cast<ULONG>(home.size()));
+    }
+}
+
 /// DXIL read back from disk, charged like the linked shader cache's entries.
 struct ReloadedDxil {
     GraphicsPipeline::LinkedDxil linked;
@@ -105,7 +166,7 @@ constexpr size_t FRAGMENT_STAGE = 4;
     }
     using SnapshotCopy = Image::SnapshotCopy;
     const SnapshotCopy copy = source->PrepareColorSnapshot(
-        view.ReadsReinterpretedCopy(), view.range.base.level, view.range.extent.levels);
+        view.ReinterpretedCopy(), view.range.base.level, view.range.extent.levels);
     switch (copy) {
     case SnapshotCopy::Failed:
         return view.Handle(type);
@@ -138,6 +199,165 @@ struct GraphicsPipeline::TextureReplayState {
     u64 integer_tick{~u64{0}};
     D3D12_GPU_VIRTUAL_ADDRESS integer_address{};
 };
+
+/// The fragment stage's texture remap (Shader::TextureRemapArray): the distinct handle words each
+/// pool holds and the table of slot bytes, rebuilt only when the handle words the arrays read
+/// change, uploaded once per submission otherwise.
+struct GraphicsPipeline::TextureRemapState {
+    /// Per array, the number of elements the bound constant buffer holds, then their words.
+    std::vector<u32> words;
+    /// Per texture descriptor (pools only): the handle word of each slot.
+    std::vector<std::vector<u32>> pools;
+    std::vector<u8> table;
+    bool valid{};
+    u64 tick{~u64{0}};
+    D3D12_GPU_VIRTUAL_ADDRESS address{};
+};
+
+namespace {
+
+std::atomic_bool warned_remap_pool_full;
+
+/// Reads the handle words the remapped arrays of a stage index, each constant buffer's span once.
+void ReadTextureRemapWords(Tegra::MemoryManager& gpu_memory, const StageBindings& info,
+                           const std::array<Tegra::Engines::ConstBufferInfo,
+                                            Maxwell::MaxConstBuffers>& cbufs,
+                           std::vector<u32>& words) {
+    static thread_local std::vector<u8> bytes;
+    std::array<u32, Maxwell::MaxConstBuffers> begin;
+    std::array<u32, Maxwell::MaxConstBuffers> end{};
+    std::array<u32, Maxwell::MaxConstBuffers> base{};
+    begin.fill(~0u);
+    words.clear();
+    const auto elements = [&](const Shader::TextureRemapArray& remap) -> u32 {
+        const auto& cbuf = cbufs[remap.cbuf_index];
+        if (!cbuf.enabled || cbuf.address == 0 || cbuf.size < remap.cbuf_offset + 4) {
+            return 0;
+        }
+        return (std::min)(remap.count, ((cbuf.size - 4 - remap.cbuf_offset) >> remap.size_shift) + 1);
+    };
+    for (const auto& remap : info.texture_remap_arrays) {
+        if (const u32 count = elements(remap); count != 0) {
+            begin[remap.cbuf_index] = (std::min)(begin[remap.cbuf_index], remap.cbuf_offset);
+            end[remap.cbuf_index] = (std::max)(end[remap.cbuf_index],
+                                               remap.cbuf_offset + ((count - 1) << remap.size_shift) + 4);
+        }
+    }
+    size_t total = 0;
+    for (size_t cbuf = 0; cbuf < begin.size(); ++cbuf) {
+        if (end[cbuf] != 0) {
+            base[cbuf] = static_cast<u32>(total);
+            total += end[cbuf] - begin[cbuf];
+        }
+    }
+    bytes.resize(total);
+    for (size_t cbuf = 0; cbuf < begin.size(); ++cbuf) {
+        if (end[cbuf] != 0) {
+            gpu_memory.ReadBlockUnsafe(cbufs[cbuf].address + begin[cbuf], bytes.data() + base[cbuf],
+                                       end[cbuf] - begin[cbuf]);
+        }
+    }
+    for (const auto& remap : info.texture_remap_arrays) {
+        const u32 count = elements(remap);
+        words.push_back(count);
+        const u8* const first =
+            bytes.data() + base[remap.cbuf_index] + (remap.cbuf_offset - begin[remap.cbuf_index]);
+        for (u32 index = 0; index < count; ++index) {
+            u32 word;
+            std::memcpy(&word, first + (size_t{index} << remap.size_shift), sizeof(word));
+            words.push_back(word & remap.mask);
+        }
+    }
+}
+
+/// Assigns each distinct handle word of the arrays a slot of its pool and writes the slot bytes.
+/// Pools keep their first slot for the elements past the constant buffer (table bytes zero).
+void BuildTextureRemap(const StageBindings& info, Tegra::MemoryManager& gpu_memory,
+                       const std::array<Tegra::Engines::ConstBufferInfo,
+                                        Maxwell::MaxConstBuffers>& cbufs,
+                       std::span<const u32> words, std::vector<std::vector<u32>>& pools,
+                       std::vector<u8>& table) {
+    constexpr u32 HASH_SIZE = 512;
+    static_assert(HASH_SIZE >= 2 * Shader::TEXTURE_REMAP_MAX_POOL);
+    struct Bucket {
+        u32 generation;
+        u32 word;
+        u32 slot;
+    };
+    static thread_local std::array<Bucket, HASH_SIZE> buckets{};
+    static thread_local u32 generation = 0;
+
+    pools.resize(info.texture_descriptors.size());
+    for (auto& pool : pools) {
+        pool.clear();
+    }
+    table.assign(Common::AlignUp(info.texture_remap_bytes, 16), 0);
+    u32 last_pool = ~0u;
+    size_t next = 0;
+    for (const auto& remap : info.texture_remap_arrays) {
+        if (remap.pool != last_pool) {
+            // Arrays of a pool are not always consecutive: start the pool's lookup over from its slots.
+            last_pool = remap.pool;
+            if (++generation == 0) {
+                buckets.fill({});
+                generation = 1;
+            }
+            const auto& pool = pools[remap.pool];
+            for (u32 slot = 0; slot < pool.size(); ++slot) {
+                u32 hash = (pool[slot] * 0x9e3779b1u) >> 23;
+                while (buckets[hash].generation == generation) {
+                    hash = (hash + 1) & (HASH_SIZE - 1);
+                }
+                buckets[hash] = {generation, pool[slot], slot};
+            }
+        }
+        auto& pool = pools[remap.pool];
+        const u32 capacity = info.texture_descriptors[remap.pool].count;
+        const u32 count = words[next++];
+        for (u32 index = 0; index < count; ++index) {
+            const u32 word = words[next++];
+            u32 hash = (word * 0x9e3779b1u) >> 23;
+            u32 slot = 0;
+            for (;; hash = (hash + 1) & (HASH_SIZE - 1)) {
+                Bucket& bucket = buckets[hash];
+                if (bucket.generation != generation) {
+                    if (pool.size() < capacity) {
+                        slot = static_cast<u32>(pool.size());
+                        pool.push_back(word);
+                        bucket = {generation, word, slot};
+                    } else {
+                        WarnOnceLog(warned_remap_pool_full,
+                                    "texture remap pool of {} slots is full; extra textures read "
+                                    "its first one", capacity);
+                    }
+                    break;
+                }
+                if (bucket.word == word) {
+                    slot = bucket.slot;
+                    break;
+                }
+            }
+            table[remap.remap_base + index] = static_cast<u8>(slot);
+        }
+    }
+    // Unused slots repeat the first handle; an empty pool reads its first array's element 0.
+    for (size_t index = 0; index < pools.size(); ++index) {
+        const Shader::TextureDescriptor& desc = info.texture_descriptors[index];
+        if (!desc.remap_pool) {
+            continue;
+        }
+        auto& pool = pools[index];
+        if (pool.empty()) {
+            const auto& cbuf = cbufs[desc.cbuf_index];
+            pool.push_back(cbuf.enabled && cbuf.address != 0
+                               ? gpu_memory.Read<u32>(cbuf.address + desc.cbuf_offset) & desc.mask
+                               : 0);
+        }
+        pool.resize(desc.count, pool.front());
+    }
+}
+
+} // Anonymous namespace
 
 void SetDrawSamplerReuse(bool enabled) {
     draw_sampler_reuse.store(enabled, std::memory_order_relaxed);
@@ -481,6 +701,10 @@ GraphicsPipeline::GraphicsPipeline(const Device& device_,
     depth_bounds = device.SupportsDepthBounds() && key.state.depth_enabled != 0 &&
                    key.state.dynamic_state.depth_bounds_enable != 0;
     blend_constants = PlanBlendConstants(key.state);
+    if (VertexLayout vertex_plan = MaxwellToD3D12::BuildVertexLayout(key.state);
+        vertex_plan.RepackMask() != 0) {
+        vertex_layout = std::make_unique<const VertexLayout>(vertex_plan);
+    }
     if (key.state.xfb_enabled != 0) {
         for (size_t index = 0; index < stream_output_strides.size(); ++index) {
             stream_output_strides[index] = key.state.xfb_state.layouts[index].stride;
@@ -534,6 +758,9 @@ GraphicsPipeline::GraphicsPipeline(const Device& device_,
         bool compiled = false;
         try {
             FT::ScopedSpan dxil_span{FT::Event::PipelineDxilLong, trace_pipeline};
+            const Common::StallWatch::Scope stall_watch{Common::StallWatch::Work::PipelineDxil,
+                                                        key.unique_hashes[1],
+                                                        key.unique_hashes[5]};
             const u64 dxil_start = SteadyMicros();
             dxil = compile_dxil(trace_pipeline, false);
             GetPipelineStats().Record(PipelineStage::Dxil, SteadyMicros() - dxil_start);
@@ -622,9 +849,67 @@ void GraphicsPipeline::RunClaimed(PendingBuild& build) {
             pending.reset();
         }
     }
+    // The thread's own priority, kept from its first build: a boost of an earlier build may still
+    // be on it, and is undone here as well.
+    thread_local const int home_priority = GetThreadPriority(GetCurrentThread());
+    const HANDLE self = GetCurrentThread();
+    const int base = std::max(home_priority, OsBuildPriority(GetPipelineBuildBase()));
+    if (home_priority != THREAD_PRIORITY_ERROR_RETURN && GetThreadPriority(self) != base) {
+        SetThreadPriority(self, base);
+    }
+    // CPUs lent for an earlier build too late to be given back by it go back here.
+    RestoreBuildCpuSets();
+    builder_boosted.store(false, std::memory_order_relaxed);
+    builder_lent.store(false, std::memory_order_relaxed);
+    builder_thread.store(BuildThreadHandle(), std::memory_order_release);
     // Moved out, so the job's captures are gone once it ran, whoever still holds the entry.
     const Common::UniqueFunction<void> job = std::move(build.run);
     job();
+    builder_thread.store(nullptr, std::memory_order_release);
+    if (builder_lent.load(std::memory_order_relaxed)) {
+        RestoreBuildCpuSets();
+    }
+    if (home_priority != THREAD_PRIORITY_ERROR_RETURN && GetThreadPriority(self) != home_priority) {
+        SetThreadPriority(self, home_priority);
+    }
+}
+
+void GraphicsPipeline::BoostBuilder() {
+    const HANDLE thread = static_cast<HANDLE>(builder_thread.load(std::memory_order_acquire));
+    if (!thread || thread == BuildThreadHandle()) {
+        return;
+    }
+    // The waiter sleeps until the build ends, so its logical processors are free meanwhile; the
+    // builder keeps its own as well. A waiter that may run anywhere has nothing to lend.
+    if (GetPipelineBuildLend() && !builder_lent.load(std::memory_order_relaxed)) {
+        std::vector<ULONG> sets = ThreadCpuSets(thread);
+        const std::vector<ULONG> mine = ThreadCpuSets(GetCurrentThread());
+        if (!sets.empty() && !mine.empty()) {
+            const std::size_t own = sets.size();
+            for (const ULONG id : mine) {
+                if (std::find(sets.begin(), sets.end(), id) == sets.end()) {
+                    sets.push_back(id);
+                }
+            }
+            if (sets.size() > own &&
+                SetThreadSelectedCpuSets(thread, sets.data(), static_cast<ULONG>(sets.size()))) {
+                builder_lent.store(true, std::memory_order_relaxed);
+                builder_lends.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    const u32 level = GetPipelineBuildBoost();
+    if (level == 0 || builder_boosted.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Raised only, never lowered: the build may run on a thread that is already higher.
+    const int target = OsBuildPriority(level);
+    const int current = GetThreadPriority(thread);
+    if (current != THREAD_PRIORITY_ERROR_RETURN && current < target &&
+        SetThreadPriority(thread, target)) {
+        builder_boosted.store(true, std::memory_order_relaxed);
+        builder_boosts.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void GraphicsPipeline::Publish(State next) {
@@ -636,17 +921,21 @@ void GraphicsPipeline::Publish(State next) {
     build_condvar.notify_all();
 }
 
-bool GraphicsPipeline::Wake(Common::ThreadWorker& worker) {
+bool GraphicsPipeline::Wake(Common::ThreadWorker& worker, bool for_draw) {
     State expected = State::Dormant;
     if (!build_state.compare_exchange_strong(expected, State::Building, std::memory_order::acq_rel)) {
         return false;
     }
-    QueueBuild(&worker, [this] {
+    QueueBuild(&worker, [this, for_draw] {
         // Without its DXIL the pipeline stays ready with no PSO: its draws are skipped. Out of
         // memory, it keeps the DXIL and stays dormant to be woken again.
         out_of_memory = false;
         if (dxil || ReloadDxil()) {
             Build();
+            if (!for_draw && pipeline_state) {
+                // Release: a reader that sees this count sees the build's own count too.
+                PipelineObjectsPrewarmed().fetch_add(1, std::memory_order_release);
+            }
         }
         Publish(out_of_memory ? State::Dormant : State::Ready);
     });
@@ -723,6 +1012,11 @@ bool GraphicsPipeline::ReloadDxil() {
     return true;
 }
 
+GraphicsPipeline::BuilderHelpStats GraphicsPipeline::GetBuilderHelpStats() noexcept {
+    return {.boosts = builder_boosts.load(std::memory_order_relaxed),
+            .lends = builder_lends.load(std::memory_order_relaxed)};
+}
+
 GraphicsPipeline::DxilReleaseStats GraphicsPipeline::GetDxilReleaseStats() noexcept {
     return {.released = dxil_released.load(std::memory_order_relaxed),
             .released_bytes = dxil_released_bytes.load(std::memory_order_relaxed),
@@ -758,6 +1052,8 @@ D3D12_GPU_VIRTUAL_ADDRESS IntegerSamplerTable::Upload(BufferCache& buffer_cache)
 void GraphicsPipeline::WaitBuilt() {
     VideoCore::FrameTrace::ScopedSpan wait_span{
         VideoCore::FrameTrace::Event::PipelineWaitLong, reinterpret_cast<uintptr_t>(this)};
+    const Common::StallWatch::Scope stall_watch{Common::StallWatch::Work::PipelineWait,
+                                                key.unique_hashes[1], key.unique_hashes[5]};
     std::shared_ptr<PendingBuild> build;
     {
         std::scoped_lock lock{build_mutex};
@@ -772,6 +1068,7 @@ void GraphicsPipeline::WaitBuilt() {
         GetPipelineStats().inline_builds.fetch_add(1, std::memory_order_relaxed);
         RunClaimed(*build);
     }
+    BoostBuilder();
     std::unique_lock lock{build_mutex};
     // A build that ran out of memory ends dormant rather than ready.
     build_condvar.wait(lock, [this] {
@@ -780,6 +1077,7 @@ void GraphicsPipeline::WaitBuilt() {
 }
 
 bool GraphicsPipeline::WaitBuiltFor(u64 microseconds) {
+    BoostBuilder();
     std::unique_lock lock{build_mutex};
     return build_condvar.wait_for(lock, std::chrono::microseconds{microseconds}, [this] {
         return build_state.load(std::memory_order::relaxed) != State::Building;
@@ -826,6 +1124,39 @@ void GraphicsPipeline::Configure(bool is_indexed, const PipelineBindContext& con
     bool any_reused = false;
 
     const bool via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+    // Texture remap: the pools' slots hold the distinct handles the arrays read in this draw.
+    out.texture_remap = 0;
+    const bool remap = layout.TextureRemapIndex() != PipelineLayout::NO_TABLE &&
+                       HasStage(FRAGMENT_STAGE) &&
+                       stage_infos[FRAGMENT_STAGE]->texture_remap_bytes != 0;
+    if (remap) {
+        const StageBindings& info = *stage_infos[FRAGMENT_STAGE];
+        const auto& cbufs = maxwell3d.state.shader_stages[FRAGMENT_STAGE].const_buffers;
+        if (!texture_remap) {
+            texture_remap = std::make_unique<TextureRemapState>();
+        }
+        TextureRemapState& state = *texture_remap;
+        static thread_local std::vector<u32> words;
+        ReadTextureRemapWords(gpu_memory, info, cbufs, words);
+        if (!state.valid || words != state.words) {
+            state.words.assign(words.begin(), words.end());
+            BuildTextureRemap(info, gpu_memory, cbufs, state.words, state.pools, state.table);
+            state.valid = true;
+            state.tick = ~u64{0};
+        }
+        const u64 tick = context.scheduler.CurrentTick();
+        if (state.tick != tick) {
+            // The staging alignment covers the root CBV's 256-byte placement.
+            const size_t size = Common::AlignUp(state.table.size(),
+                                                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+            const StagingBufferRef ref = buffer_cache.runtime.UploadStagingBuffer(size);
+            std::memset(ref.mapped_span.data(), 0, size);
+            std::memcpy(ref.mapped_span.data(), state.table.data(), state.table.size());
+            state.address = ref.buffer->GetGPUVirtualAddress() + ref.offset;
+            state.tick = tick;
+        }
+        out.texture_remap = state.address;
+    }
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
         if (!HasStage(stage)) {
             continue;
@@ -844,6 +1175,11 @@ void GraphicsPipeline::Configure(bool is_indexed, const PipelineBindContext& con
                                          Shader::TextureDescriptor>) {
                 if (desc.varying_handle) [[unlikely]] {
                     return Tegra::Texture::TexturePair(out.vertex_texture_handle, via_header_index);
+                }
+                if (desc.remap_pool) [[unlikely]] {
+                    const size_t pool = &desc - info.texture_descriptors.data();
+                    return Tegra::Texture::TexturePair(texture_remap->pools[pool][index],
+                                                       via_header_index);
                 }
             }
             return ReadTextureHandle(gpu_memory, desc, index, via_header_index,
@@ -949,6 +1285,22 @@ void GraphicsPipeline::Configure(bool is_indexed, const PipelineBindContext& con
         texture_buffer_it += info.num_texture_views;
     }
 
+    if (VideoCommon::GeoHunt::Enabled()) [[unlikely]] {
+        VideoCommon::GeoHunt::SetShaders(key.unique_hashes[1], key.unique_hashes[5], false);
+    }
+    // The generic cache only rebinds the vertex slots it marked dirty. A repacked stream is
+    // revalidated by every draw (a cache hit while its source is unchanged), and a slot this
+    // pipeline places differently than the last one must be bound again.
+    BufferCacheRuntime& buffer_runtime = buffer_cache.runtime;
+    buffer_runtime.SetVertexLayout(vertex_layout.get());
+    if (const u32 rebind = buffer_runtime.RepackedVertexSlots() |
+                           (vertex_layout ? vertex_layout->RepackMask() : 0U);
+        rebind != 0) [[unlikely]] {
+        auto& flags = context.maxwell3d.dirty.flags;
+        for (u32 mask = rebind; mask != 0; mask &= mask - 1) {
+            flags[VideoCommon::Dirty::VertexBuffer0 + std::countr_zero(mask)] = true;
+        }
+    }
     buffer_cache.UpdateGraphicsBuffers(is_indexed);
     buffer_cache.BindHostGeometryBuffers(is_indexed);
     lap.Lap(VideoCore::Perf::Counter::DrawBuffersNs);
@@ -1283,9 +1635,14 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC GraphicsPipeline::Describe(
         }
         const u32 slot = attribute.buffer;
         const u32 divisor = state.binding_divisors[slot];
+        // Repacked slots move the attribute (VertexLayout); the others keep the guest's place.
+        const u32 offset = vertex_layout ? vertex_layout->HostOffset(index)
+                                         : static_cast<u32>(attribute.offset);
+        const u32 stride =
+            vertex_layout ? vertex_layout->HostStride(slot) : state.vertex_strides[slot];
         // Part k of an attribute fetched in parts is generic N + 32k (MakeRuntimeInfo).
         const MaxwellToD3D12::AttributeFetch fetch = MaxwellToD3D12::SplitAttributeFetch(
-            attribute.Type(), attribute.Size(), attribute.offset, state.vertex_strides[slot]);
+            attribute.Type(), attribute.Size(), offset, stride);
         if (fetch.parts > 1) {
             format = fetch.part_format;
         }
@@ -1301,7 +1658,7 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC GraphicsPipeline::Describe(
                 .SemanticIndex = static_cast<UINT>(index + part * Shader::IR::NUM_GENERICS),
                 .Format = format,
                 .InputSlot = slot,
-                .AlignedByteOffset = attribute.offset + part * fetch.part_bytes,
+                .AlignedByteOffset = offset + part * fetch.part_bytes,
                 .InputSlotClass = divisor != 0 ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
                                                : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
                 .InstanceDataStepRate = divisor,
@@ -1451,6 +1808,45 @@ ComPtr<ID3D12PipelineState> GraphicsPipeline::CreatePickProbePipeline(
     ComPtr<ID3D12PipelineState> result;
     ThrowIfFailed(device.Get()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)),
                   "pick capture probe pipeline");
+    return result;
+}
+
+ComPtr<ID3D12PipelineState> GraphicsPipeline::CreateShaderProbePipeline(
+    std::span<const u8> ps) const {
+    if (!dxil || has_stage[1] || has_stage[2] || has_stage[3])
+        throw std::runtime_error("shader probe: unsupported stages");
+    for (const auto& info : stage_infos) {
+        if (info && (!info->storage_buffers_descriptors.empty() ||
+                     !info->image_descriptors.empty() || !info->image_buffer_descriptors.empty()))
+            throw std::runtime_error("shader probe: side effects rejected");
+    }
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    auto desc = Describe(elements);
+    if (desc.SampleDesc.Count != 1 || desc.NumRenderTargets != 1 || desc.StreamOutput.NumEntries)
+        throw std::runtime_error("shader probe: unsupported framebuffer");
+    desc.PS = {ps.data(), ps.size()};
+    desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    desc.BlendState.AlphaToCoverageEnable = FALSE;
+    desc.BlendState.IndependentBlendEnable = FALSE;
+    desc.BlendState.RenderTarget[0] = {};
+    desc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+    desc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+    desc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+    desc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+    desc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+    desc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    desc.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    auto& depth = desc.DepthStencilState;
+    // The guest depth already holds this draw's winners: replay against it, never write it.
+    depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    depth.StencilWriteMask = 0;
+    if (depth.DepthFunc == D3D12_COMPARISON_FUNC_LESS) depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    if (depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER)
+        depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    ComPtr<ID3D12PipelineState> result;
+    ThrowIfFailed(device.Get()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)),
+                  "shader capture probe pipeline");
     return result;
 }
 
@@ -1613,6 +2009,51 @@ bool FirstFailure(u64 key_hash) {
     std::scoped_lock lock{mutex};
     return failed.insert(key_hash).second;
 }
+
+/// A driver PSO slower than this keeps its stages' DXIL on disk for offline study.
+constexpr u64 SLOW_PSO_US = 5'000'000;
+
+/// Writes the DXIL of a pipeline the driver took a long time to create, once per pipeline, to
+/// LogDir/slow_pso/<vs>_<ps>_<stage>.dxil, so it can be dumped and reduced on a PC.
+void DumpSlowPso(u64 key_hash, u64 vs, u64 ps, u64 elapsed_us, std::optional<u64> cpu_ns,
+                 u32 others_at_start, u32 others_at_end, bool boosted, bool lent,
+                 const std::array<std::vector<u8>, Maxwell::MaxShaderStage>& stages) {
+    static std::mutex mutex;
+    static std::unordered_set<u64> dumped;
+    {
+        std::scoped_lock lock{mutex};
+        if (!dumped.insert(key_hash).second) {
+            return;
+        }
+    }
+    static constexpr std::array<const char*, Maxwell::MaxShaderStage> names{"vs", "hs", "ds", "gs",
+                                                                            "ps"};
+    const auto dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "slow_pso";
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    size_t written = 0;
+    for (size_t stage = 0; stage < stages.size(); ++stage) {
+        if (stages[stage].empty()) {
+            continue;
+        }
+        std::ofstream out(dir / fmt::format("{:016x}_{:016x}_{}.dxil", vs, ps, names[stage]),
+                          std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(stages[stage].data()),
+                  static_cast<std::streamsize>(stages[stage].size()));
+        written += out ? 1 : 0;
+    }
+    // CPU time far below the wall time: the thread was waiting for a core (or a lock), not
+    // compiling.
+    const std::string cpu =
+        cpu_ns ? fmt::format("{:.1f} s", static_cast<double>(*cpu_ns) / 1e9) : "unknown";
+    LOG_WARNING(Render,
+                "D3D12: the driver took {:.1f} s to create the PSO of VS {:016x} PS {:016x} "
+                "(thread CPU time {}, other PSOs in the driver {} at start and {} at end, {}, {}); "
+                "{} stages saved in slow_pso",
+                static_cast<double>(elapsed_us) / 1e6, vs, ps, cpu, others_at_start,
+                others_at_end, boosted ? "raised for a waiting thread" : "not raised",
+                lent ? "given the waiting thread's CPUs" : "no CPUs lent", written);
+}
 } // Anonymous namespace
 
 void GraphicsPipeline::LinkedDxil::PreparePsoHashes() {
@@ -1701,10 +2142,14 @@ void GraphicsPipeline::Build(bool flatten_on_fault) try {
     };
     const auto create = [&] {
         const u64 create_start = SteadyMicros();
+        const std::optional<u64> cpu_start = Common::CurrentThreadCpuTimeNs();
+        const u32 others_at_start = pso_creates_in_flight.fetch_add(1, std::memory_order_relaxed);
         VideoCore::Perf::ScopedTimer timer{VideoCore::Perf::Counter::PsoCreateUs};
         VideoCore::Perf::Add(VideoCore::Perf::Counter::PsoCreates, 1);
         VideoCore::FrameTrace::ScopedSpan pso_span{
             VideoCore::FrameTrace::Event::PipelinePsoLong, reinterpret_cast<uintptr_t>(this)};
+        const Common::StallWatch::Scope stall_watch{Common::StallWatch::Work::DriverPso,
+                                                    key.unique_hashes[1], key.unique_hashes[5]};
         ResidentGraphicsPso result;
         result.root = desc.pRootSignature;
         result.index_charge = Common::MemoryCharge(Common::MemoryAccount::Pipelines, index_bytes, 0);
@@ -1718,7 +2163,18 @@ void GraphicsPipeline::Build(bool flatten_on_fault) try {
         } else {
             hr = create_pso(result.handle);
         }
-        GetPipelineStats().Record(PipelineStage::PsoCreate, SteadyMicros() - create_start);
+        const u64 create_us = SteadyMicros() - create_start;
+        const u32 others_at_end = pso_creates_in_flight.fetch_sub(1, std::memory_order_relaxed) - 1;
+        GetPipelineStats().Record(PipelineStage::PsoCreate, create_us);
+        if (create_us >= SLOW_PSO_US) {
+            const std::optional<u64> cpu_end = Common::CurrentThreadCpuTimeNs();
+            const std::optional<u64> cpu_ns =
+                cpu_start && cpu_end ? std::optional<u64>{*cpu_end - *cpu_start} : std::nullopt;
+            DumpSlowPso(key.Hash(), key.unique_hashes[1], key.unique_hashes[5], create_us, cpu_ns,
+                        others_at_start, others_at_end,
+                        builder_boosted.load(std::memory_order_relaxed),
+                        builder_lent.load(std::memory_order_relaxed), stages);
+        }
         // Failed entries must not poison the index. All current waiters receive the HRESULT.
         if (FAILED(hr)) {
             throw hr;
@@ -1808,6 +2264,7 @@ void GraphicsPipeline::Build(bool flatten_on_fault) try {
             key.unique_hashes[2], key.unique_hashes[3], key.unique_hashes[4], key.unique_hashes[5],
             num_attachments, static_cast<u32>(desc.RTVFormats[0]), static_cast<u32>(desc.DSVFormat));
     }
+    PipelineObjectsBuilt().fetch_add(1, std::memory_order_relaxed);
     LOG_INFO(Render,
              "D3D12: pipeline built for VS {:016x} PS {:016x} ({} attributes, {} RTs, RT0 {}, "
              "DSV {}, {} + {} descriptors, features VS {:x} PS {:x})",

@@ -8,6 +8,7 @@
  "cpu-texture-writes": "pass",
  "demote-helper": "pass",
  "depth-region-copy": "pass",
+ "download-shadow": "pass",
  "draw-preparation": "pass",
  "draw-sampler-cache": "pass",
  "draw-targets": "pass",
@@ -45,6 +46,7 @@
  "unit-pipeline-residency": "pass",
  "unit-prewarm-budget": "pass",
  "unit-spsc-wake-queue": "pass",
+ "unit-view-cast": "pass",
  "upload-copy": "pass",
  "xfb-stream-output": "pass"
 }

@@ -280,7 +280,7 @@ void LibrarySession::OnPointerPressed(PointerEventArgs const& e) {
     const float x = static_cast<float>((p.X * dpi - (width - 1280 * scale) / 2) / scale);
     const float y = static_cast<float>((p.Y * dpi - (height - 720 * scale) / 2) / scale);
     const bool handled = PressDialog(x, y) || PressGameOptions(x, y) || PressUpdatePage(x, y) || PressHeader(x, y) ||
-                         PressConfiguration(x, y) || PressKeyboardEditor(x, y) || PressPadPicker(x, y);
+                         PressOnline(x, y) || PressConfiguration(x, y) || PressKeyboardEditor(x, y) || PressPadPicker(x, y);
     if (!handled) {
         if (settings) PressControllerPanel(x, y);
         else if (!loading) PressLibrary(x, y);
@@ -300,7 +300,7 @@ bool LibrarySession::PressDialog(float x, float y) {
     }
     if (system_page.name_editor) {
         using L = SystemPageLayout;
-        if (const auto key = TextEntryPanelLayout::KeyAt(x - L::EditorX, y - L::EditorY)) {
+        if (const auto key = TextEntryPanelLayout::KeyAt(x - L::EditorX, y - L::EditorY, system_page.name_editor->Numeric())) {
             auto& editor = *system_page.name_editor;
             editor.Focus(key->first, key->second);
             if (editor.Press() == TextEntry::Result::Done) finish_name_editor = true;
@@ -396,6 +396,56 @@ bool LibrarySession::PressHeader(float x, float y) {
     return false;
 }
 
+// The Online tab: a press on a row focuses it and does what A does; the list's button refreshes it.
+bool LibrarySession::PressOnline(float x, float y) {
+    if (tab != LibraryTab::Online || settings || game_options.open || panel.BindingEditorOpen() || panel.expanded)
+        return false;
+    const auto target = canvas->HitAt(x, y);
+    if (target.hit == LibraryHit::OnlineRow && target.index < OnlineRowCount(online_page)) {
+        online_page.selected = target.index;
+        if (OnlineInRooms(online_page)) online_page.last_room = target.index - OnlinePage::FixedRows;
+        else online_page.last_form = target.index;
+        actions |= Play;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::OnlineRefresh) {
+        actions |= Refresh;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::OnlineHostRow && target.index < OnlinePage::HostRows) {
+        online_page.host_selected = target.index;
+        actions |= Play;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::OnlineMode) {
+        if (online_page.host != (target.index == 1)) actions |= Pin;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::OnlineNetwork) {
+        if (online_page.nextendo != (target.index == 1)) actions |= NextManagerTab;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::NextendoRow && target.index < NextendoPage::Rows) {
+        online_page.nx.selected = target.index;
+        online_page.nx.in_games = false;
+        actions |= Play;
+        dirty = true;
+        return true;
+    }
+    if (target.hit == LibraryHit::NextendoGame && target.index < online_page.nx.games.size()) {
+        online_page.nx.in_games = true;
+        online_page.nx.game = target.index;
+        dirty = true;
+        return true;
+    }
+    return false;
+}
+
 bool LibrarySession::PressConfiguration(float x, float y) {
     if (configuration.open && !content_session && !panel.BindingEditorOpen() && !panel.expanded) {
         const auto target = canvas->HitAt(x, y);
@@ -416,8 +466,9 @@ bool LibrarySession::PressConfiguration(float x, float y) {
             actions |= Play;
             dirty = true;
         } else if (target.hit == LibraryHit::SettingRow) {
-            if (system_page.open) system_page.selected = target.index;
-            else if (graphics_page.open) graphics_page.selected = target.index;
+            if (system_page.open && system_page.stats_open) system_page.stats_selected = target.index;
+            else if (system_page.open) system_page.selected = target.index;
+            else if (graphics_page.open) graphics_page.cursor.selected = target.index;
             else if (configuration.files) configuration.selected = target.index;
             else setting_row = static_cast<unsigned>(target.index);
             actions |= Play;
@@ -625,7 +676,7 @@ void LibrarySession::UpdateControllers(TimePoint now) {
     }
     if (catalog_changed && panel.pad_picker.open) BuildPadPicker();
     const unsigned context = configuration.confirm_import ? 1001 : configuration.network_screen ? 1000 : game_options.open ? (7 + static_cast<unsigned>(game_options.selected) * 3 + static_cast<unsigned>(game_options.focus)) :
-        graphics_page.open ? 1002 : system_page.name_editor ? 6 : system_page.open ? 5 :
+        graphics_page.open ? 1002 : system_page.name_editor ? 6 : online_page.open ? 1003 : system_page.open ? 5 :
         panel.BindingEditorOpen() ? 3 : panel.expanded ? 2 : settings ? 1 : configuration.open ? 4 : 0;
     if (context != navigation_context) {
         stick_navigation.Reset(); manager_dpad.Reset(); trigger_tabs.Reset(); navigation_context = context;
@@ -796,6 +847,12 @@ void LibrarySession::ReadPad(TimePoint now) {
                 if (hit(GamepadButtons::DPadDown)) directions |= Down;
                 if (hit(GamepadButtons::DPadLeft)) directions |= Left;
                 if (hit(GamepadButtons::DPadRight)) directions |= Right;
+                // The Online tab's triggers swap its view between Eden rooms and Nextendo.
+                if (tab == LibraryTab::Online) {
+                    const auto triggers = trigger_tabs.Update(reading.LeftTrigger, reading.RightTrigger);
+                    if (triggers == 1) actions |= PreviousManagerTab;
+                    if (triggers == 2) actions |= NextManagerTab;
+                }
             }
             if (panel.pad_map.open && panel.pad_map.capturing) {
                 // ReadMapTarget listens to the controller being mapped.

@@ -18,6 +18,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
+#include "common/log_throttle.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/write_combined_copy.h"
@@ -441,10 +442,12 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
-            LOG_ERROR(
-                HW_Memory,
-                "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
-                current_vaddr, address, size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory,
+                          "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {}){}",
+                          current_vaddr, address, size, Common::LogThrottle::Note(n));
+            }
             std::memset(dest_pointer, 0, copy_amount);
         },
         [&](size_t copy_amount, const u8* const src_ptr) {
@@ -460,10 +463,12 @@ void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_poin
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
-            LOG_ERROR(
-                HW_Memory,
-                "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {})",
-                current_vaddr, address, size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory,
+                          "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {}){}",
+                          current_vaddr, address, size, Common::LogThrottle::Note(n));
+            }
         },
         [&](size_t copy_amount, u8* const dst_ptr) {
             std::memcpy(dst_ptr, src_pointer, copy_amount);
@@ -499,10 +504,12 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafeCopy(DAddr address, void* dest_
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
-            LOG_ERROR(
-                HW_Memory,
-                "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
-                current_vaddr, address, size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory,
+                          "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {}){}",
+                          current_vaddr, address, size, Common::LogThrottle::Note(n));
+            }
             std::memset(dest_pointer, 0, copy_amount);
         },
         [&](size_t copy_amount, const u8* const src_ptr) {
@@ -519,10 +526,12 @@ void DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* sr
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
-            LOG_ERROR(
-                HW_Memory,
-                "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {})",
-                current_vaddr, address, size);
+            static Common::LogThrottle throttle;
+            if (const u64 n = throttle.Next()) {
+                LOG_ERROR(HW_Memory,
+                          "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {}){}",
+                          current_vaddr, address, size, Common::LogThrottle::Note(n));
+            }
         },
         [&](size_t copy_amount, u8* const dst_ptr) {
             std::memcpy(dst_ptr, src_pointer, copy_amount);
@@ -550,6 +559,40 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
     registered_processes[asid.id] = nullptr;
     id_pool.push_front(asid.id);
+}
+
+template <typename Traits>
+typename DeviceMemoryManager<Traits>::PageProbe DeviceMemoryManager<Traits>::ProbePage(
+    DAddr address) {
+    PageProbe probe{};
+    const size_t page = address >> page_bits;
+    const auto count_of = [&](size_t device_page) -> u32 {
+        return cached_pages->at(device_page >> subentries_shift)
+            .Count(device_page)
+            .load(std::memory_order_relaxed);
+    };
+    probe.cached_count = count_of(page);
+    const auto [asid, vaddress] = ExtractCPUBacking(page);
+    probe.asid = static_cast<u32>(asid.id);
+    probe.cpu_page = vaddress & ~static_cast<VAddr>(page_mask);
+    Memory::Memory* const process =
+        asid.id < registered_processes.size() ? registered_processes[asid.id] : nullptr;
+    if (process != nullptr && probe.cpu_page != 0) {
+        probe.cpu_cached = DeviceMethods::IsRegionCaching(process, probe.cpu_page);
+    }
+    const u32 physical = tracked_entries[page].compressed_physical_ptr;
+    if (physical == 0) {
+        return probe;
+    }
+    Common::ScratchBuffer<u32> device_pages;
+    InnerGatherDeviceAddresses(device_pages, PAddr(physical - 1) << page_bits);
+    for (const u32 device_page : device_pages) {
+        ++probe.aliases;
+        if (count_of(device_page) != 0) {
+            ++probe.alias_cached;
+        }
+    }
+    return probe;
 }
 
 template <typename Traits>

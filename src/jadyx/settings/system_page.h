@@ -6,6 +6,8 @@
 // loop routes input here and acts on the returned effect (save, clear the cache, ...); the canvas
 // draws from the same state and the layout below, which pointer hit tests share.
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include "jadyx/updates/updater.h"
 #include <string>
@@ -17,10 +19,28 @@
 
 namespace Jadyx {
 
+/// What the shared keyboard (SystemPage::name_editor) is typing. Settings > Online borrows it.
+enum class EditorPurpose : std::uint8_t {
+    UserName, OnlineNickname, OnlineAddress, OnlinePort, OnlinePassword, RoomPassword,
+    HostName, HostSlots, HostPort, HostPassword, ChatMessage,
+    DsuAddress,   ///< Settings > Controller > DSU controllers: a server's IP.
+    NextendoServer, NextendoNat, ///< Online > Nextendo: the game and NAT servers' IPs.
+};
+
+/// Ports, counts and IP addresses take the numeric pad; names and server hosts the full keyboard.
+constexpr bool NumericEditor(EditorPurpose purpose) {
+    return purpose == EditorPurpose::OnlinePort || purpose == EditorPurpose::HostSlots ||
+           purpose == EditorPurpose::HostPort || purpose == EditorPurpose::DsuAddress ||
+           purpose == EditorPurpose::NextendoServer || purpose == EditorPurpose::NextendoNat;
+}
+
 struct SystemPage {
-    enum Row : std::size_t { UserName, InterfaceLanguage, GameLanguage, Region, AdultMods, PerformanceStats, PulseSessions, PlayTime, MultipleControllers, OfflineMode, MiiEditor, ClearCache, Updates, RowCount };
+    enum Row : std::size_t { UserName, InterfaceLanguage, GameLanguage, Region, ClockFormat, GameDate, DateYear, DateMonth, DateDay, SurroundSound, AdultMods, PerformanceStats, PulseSessions, PlayTime, OfflineMode, MiiEditor, ClearCache, Updates, RowCount };
 
     bool updates_open{};
+    /// Performance statistics' own rows (StatsRows), opened from its row.
+    bool stats_open{};
+    std::size_t stats_selected{};
     std::size_t update_row{}, update_detail{}, update_scroll{};
     Updates::Snapshot update;
     bool updated{}; ///< This launch confirmed a new version: shown until the next input.
@@ -30,6 +50,7 @@ struct SystemPage {
     SystemLocale locale;     ///< As Windows reports it, for the "Automatic (...)" values.
     std::wstring notice;
     std::optional<TextEntry> name_editor;
+    EditorPurpose editor_purpose{EditorPurpose::UserName};
     std::wstring editor_notice;
 };
 
@@ -57,9 +78,42 @@ inline std::optional<std::wstring> StepUiLanguage(const std::wstring& current, b
 }
 } // namespace SystemPageDetail
 
+/// Performance statistics' rows: show, profile, online lines, text size and, in Custom, each line.
+inline SystemPageEffect HandleStatsInput(SystemPage& page, SystemInput input) {
+    auto& settings = page.settings;
+    auto& stats = settings.stats;
+    const auto rows = StatsRows(stats);
+    page.stats_selected = std::min(page.stats_selected, rows.size() - 1);
+    switch (input) {
+    case SystemInput::Up:
+        page.stats_selected = (page.stats_selected + rows.size() - 1) % rows.size();
+        return SystemPageEffect::None;
+    case SystemInput::Down:
+        page.stats_selected = (page.stats_selected + 1) % rows.size();
+        return SystemPageEffect::None;
+    case SystemInput::Back:
+        page.stats_open = false;
+        return SystemPageEffect::None;
+    default:
+        break;
+    }
+    const bool back = input == SystemInput::Left;
+    switch (const StatsRow row = rows[page.stats_selected]) {
+    case StatsRow::Show:     settings.show_performance_stats = !settings.show_performance_stats; break;
+    case StatsRow::Profile:  stats.profile = StepStatsEnum(stats.profile, back); break;
+    case StatsRow::Network:  stats.network = !stats.network; break;
+    case StatsRow::TextSize: stats.text_size = StepStatsEnum(stats.text_size, back); break;
+    default:                 stats.custom_items ^= StatsItemBit(RowItem(row)); break;
+    }
+    // Leaving Custom drops its rows; the focus stays on the profile.
+    page.stats_selected = std::min(page.stats_selected, StatsRows(stats).size() - 1);
+    return SystemPageEffect::Changed;
+}
+
 /// Applies one input to the page (not to the name editor, which the library drives directly).
 inline SystemPageEffect HandleSystemInput(SystemPage& page, SystemInput input) {
     using Row = SystemPage::Row;
+    if (page.stats_open) return HandleStatsInput(page, input);
     switch (input) {
     case SystemInput::Up:
         page.selected = (page.selected + Row::RowCount - 1) % Row::RowCount;
@@ -81,6 +135,7 @@ inline SystemPageEffect HandleSystemInput(SystemPage& page, SystemInput input) {
     case Row::UserName:
         if (input != SystemInput::Confirm) return SystemPageEffect::None;
         page.name_editor.emplace(settings.user_name, MaxUserNameLength);
+        page.editor_purpose = EditorPurpose::UserName;
         page.editor_notice.clear();
         return SystemPageEffect::EditName;
     case Row::InterfaceLanguage:
@@ -92,20 +147,38 @@ inline SystemPageEffect HandleSystemInput(SystemPage& page, SystemInput input) {
     case Row::Region:
         settings.region = StepChoice(settings.region, SelectableRegions(), back);
         return SystemPageEffect::Changed;
+    case Row::ClockFormat:
+        settings.clock_24h = !settings.clock_24h;
+        return SystemPageEffect::Changed;
+    case Row::GameDate:
+        // Automatic <-> custom; a new custom date starts at today's.
+        settings.game_date = settings.game_date ? std::nullopt : std::optional<GameDate>{TodayLocal()};
+        return SystemPageEffect::Changed;
+    case Row::DateYear:
+    case Row::DateMonth:
+    case Row::DateDay: {
+        const auto field = page.selected == Row::DateYear    ? GameDateField::Year
+                           : page.selected == Row::DateMonth ? GameDateField::Month
+                                                             : GameDateField::Day;
+        settings.game_date = StepGameDate(settings.game_date.value_or(TodayLocal()), field, back);
+        return SystemPageEffect::Changed;
+    }
+    case Row::SurroundSound:
+        settings.surround_sound = !settings.surround_sound;
+        return SystemPageEffect::Changed;
     case Row::AdultMods:
         settings.show_adult_mods = !settings.show_adult_mods;
         return SystemPageEffect::Changed;
     case Row::PerformanceStats:
-        settings.show_performance_stats = !settings.show_performance_stats;
-        return SystemPageEffect::Changed;
+        if (input != SystemInput::Confirm) return SystemPageEffect::None;
+        page.stats_open = true;
+        page.stats_selected = 0;
+        return SystemPageEffect::None;
     case Row::PulseSessions:
         settings.pulse_sessions = !settings.pulse_sessions;
         return SystemPageEffect::Changed;
     case Row::PlayTime:
         settings.track_play_time = !settings.track_play_time;
-        return SystemPageEffect::Changed;
-    case Row::MultipleControllers:
-        settings.multiple_controllers = !settings.multiple_controllers;
         return SystemPageEffect::Changed;
     case Row::OfflineMode:
         settings.offline_mode = !settings.offline_mode;
@@ -140,6 +213,44 @@ inline SystemPageEffect FinishNameEditor(SystemPage& page, bool accept) {
     return SystemPageEffect::NameDone;
 }
 
+inline I18n::Text StatsProfileText(StatsProfile profile) {
+    using I18n::Text;
+    switch (profile) {
+    case StatsProfile::Standard: return Text::StatsProfileStandard;
+    case StatsProfile::Minimal:  return Text::StatsProfileMinimal;
+    case StatsProfile::Custom:   return Text::StatsProfileCustom;
+    default:                     return Text::StatsProfileFull;
+    }
+}
+inline I18n::Text StatsProfileHint(StatsProfile profile) {
+    using I18n::Text;
+    switch (profile) {
+    case StatsProfile::Standard: return Text::StatsProfileStandardHint;
+    case StatsProfile::Minimal:  return Text::StatsProfileMinimalHint;
+    case StatsProfile::Custom:   return Text::StatsProfileCustomHint;
+    default:                     return Text::StatsProfileFullHint;
+    }
+}
+inline I18n::Text StatsTextSizeText(StatsTextSize size) {
+    using I18n::Text;
+    switch (size) {
+    case StatsTextSize::Small: return Text::StatsSizeSmall;
+    case StatsTextSize::Large: return Text::StatsSizeLarge;
+    case StatsTextSize::Huge:  return Text::StatsSizeHuge;
+    default:                   return Text::StatsSizeNormal;
+    }
+}
+/// Toggle rows: whether each is on.
+inline bool StatsRowOn(const SystemSettings& settings, StatsRow row) {
+    switch (row) {
+    case StatsRow::Show:    return settings.show_performance_stats;
+    case StatsRow::Network: return settings.stats.network;
+    case StatsRow::Profile:
+    case StatsRow::TextSize: return false;
+    default:                return (settings.stats.custom_items & StatsItemBit(RowItem(row))) != 0;
+    }
+}
+
 inline I18n::Text SystemRowTitle(SystemPage::Row row) {
     using I18n::Text;
     switch (row) {
@@ -148,11 +259,16 @@ inline I18n::Text SystemRowTitle(SystemPage::Row row) {
     case SystemPage::InterfaceLanguage: return Text::InterfaceLanguage;
     case SystemPage::GameLanguage:      return Text::GameLanguage;
     case SystemPage::Region:            return Text::ConsoleRegion;
+    case SystemPage::ClockFormat:       return Text::ClockFormat;
+    case SystemPage::GameDate:          return Text::GameDate;
+    case SystemPage::DateYear:          return Text::DateYear;
+    case SystemPage::DateMonth:         return Text::DateMonth;
+    case SystemPage::DateDay:           return Text::DateDay;
+    case SystemPage::SurroundSound:     return Text::SurroundSound;
     case SystemPage::PerformanceStats:  return Text::PerformanceStats;
     case SystemPage::AdultMods:         return Text::ModsAdult;
     case SystemPage::PulseSessions:     return Text::PulseSessions;
     case SystemPage::PlayTime:          return Text::PlayTimeTracking;
-    case SystemPage::MultipleControllers: return Text::MultipleControllers;
     case SystemPage::OfflineMode:       return Text::OfflineMode;
     case SystemPage::MiiEditor:         return Text::MiiEditor;
     default:                            return Text::ClearLibraryCache;
@@ -167,11 +283,16 @@ inline I18n::Text SystemRowHint(SystemPage::Row row) {
     case SystemPage::InterfaceLanguage: return Text::InterfaceLanguageHint;
     case SystemPage::GameLanguage:      return Text::GameLanguageHint;
     case SystemPage::Region:            return Text::ConsoleRegionHint;
+    case SystemPage::ClockFormat:       return Text::ClockFormatHint;
+    case SystemPage::GameDate:          return Text::GameDateHint;
+    case SystemPage::DateYear:
+    case SystemPage::DateMonth:
+    case SystemPage::DateDay:           return Text::DateFieldHint;
+    case SystemPage::SurroundSound:     return Text::SurroundSoundHint;
     case SystemPage::PerformanceStats:  return Text::PerformanceStatsHint;
     case SystemPage::AdultMods:         return Text::ModsAdultHint;
     case SystemPage::PulseSessions:     return Text::PulseSessionsHint;
     case SystemPage::PlayTime:          return Text::PlayTimeTrackingHint;
-    case SystemPage::MultipleControllers: return Text::MultipleControllersHint;
     case SystemPage::OfflineMode:       return Text::OfflineModeHint;
     case SystemPage::MiiEditor:         return Text::MiiEditorHint;
     default:                            return Text::ClearLibraryCacheHint;
@@ -198,20 +319,73 @@ inline std::wstring SystemRowValue(const SystemPage& page, SystemPage::Row row) 
     case SystemPage::Region:
         if (settings.region) return std::wstring{I18n::Tr(RegionText(*settings.region))};
         return automatic(I18n::Tr(RegionText(RegionForLocale(page.locale))));
+    case SystemPage::ClockFormat:
+        return std::wstring{I18n::Tr(settings.clock_24h ? Text::Clock24h : Text::Clock12h)};
+    case SystemPage::GameDate:
+        if (settings.game_date) return I18n::Format(Text::GameDateCustom, {FormatGameDate(*settings.game_date)});
+        return automatic(FormatGameDate(TodayLocal()));
+    case SystemPage::DateYear:
+    case SystemPage::DateMonth:
+    case SystemPage::DateDay: {
+        // Automatic shows today's, which the first change starts from.
+        const auto date = ClampGameDate(settings.game_date.value_or(TodayLocal()));
+        const int value = row == SystemPage::DateYear ? date.year : row == SystemPage::DateMonth ? date.month : date.day;
+        return std::to_wstring(value);
+    }
+    case SystemPage::SurroundSound:
+        return std::wstring{I18n::Tr(settings.surround_sound ? Text::Yes : Text::No)};
     case SystemPage::PerformanceStats:
-        return std::wstring{I18n::Tr(settings.show_performance_stats ? Text::Yes : Text::No)};
+        return std::wstring{I18n::Tr(settings.show_performance_stats ? StatsProfileText(settings.stats.profile) : Text::No)};
     case SystemPage::AdultMods:
         return std::wstring{I18n::Tr(settings.show_adult_mods ? Text::ModsAdultShown : Text::ModsAdultHidden)};
     case SystemPage::PulseSessions:
         return std::wstring{I18n::Tr(settings.pulse_sessions ? Text::Yes : Text::No)};
     case SystemPage::PlayTime:
         return std::wstring{I18n::Tr(settings.track_play_time ? Text::Yes : Text::No)};
-    case SystemPage::MultipleControllers:
-        return std::wstring{I18n::Tr(settings.multiple_controllers ? Text::Yes : Text::No)};
     case SystemPage::OfflineMode:
         return std::wstring{I18n::Tr(settings.offline_mode ? Text::Yes : Text::No)};
     default:
         return {};
+    }
+}
+
+inline I18n::Text StatsRowTitle(StatsRow row) {
+    using I18n::Text;
+    switch (row) {
+    case StatsRow::Show:      return Text::StatsShow;
+    case StatsRow::Profile:   return Text::StatsProfile;
+    case StatsRow::Network:   return Text::StatsNetwork;
+    case StatsRow::TextSize:  return Text::StatsTextSize;
+    case StatsRow::Fps:       return Text::StatsLineFps;
+    case StatsRow::FrameTime: return Text::StatsLineFrameTime;
+    case StatsRow::Cpu:       return Text::StatsLineCpu;
+    case StatsRow::Gpu:       return Text::StatsLineGpu;
+    case StatsRow::Memory:    return Text::StatsLineMemory;
+    default:                  return Text::StatsLineHitch;
+    }
+}
+
+/// The hint under a row; the profile's says which lines it shows.
+inline std::wstring StatsRowHint(const SystemSettings& settings, StatsRow row) {
+    using I18n::Text;
+    switch (row) {
+    case StatsRow::Show:     return std::wstring{I18n::Tr(Text::StatsShowHint)};
+    case StatsRow::Profile:  return std::wstring{I18n::Tr(StatsProfileHint(settings.stats.profile))};
+    case StatsRow::Network:  return std::wstring{I18n::Tr(Text::StatsNetworkHint)};
+    case StatsRow::TextSize: return std::wstring{I18n::Tr(Text::StatsTextSizeHint)};
+    default:                 return {};
+    }
+}
+
+inline std::wstring StatsRowValue(const SystemSettings& settings, StatsRow row) {
+    using I18n::Text;
+    const auto yes_no = [](bool on) { return std::wstring{I18n::Tr(on ? Text::Yes : Text::No)}; };
+    switch (row) {
+    case StatsRow::Show:     return yes_no(settings.show_performance_stats);
+    case StatsRow::Profile:  return std::wstring{I18n::Tr(StatsProfileText(settings.stats.profile))};
+    case StatsRow::Network:  return yes_no(settings.stats.network);
+    case StatsRow::TextSize: return std::wstring{I18n::Tr(StatsTextSizeText(settings.stats.text_size))};
+    default:                 return yes_no(StatsRowOn(settings, row));
     }
 }
 

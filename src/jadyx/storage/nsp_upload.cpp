@@ -77,7 +77,8 @@ bool ValidName(const std::string& name, bool system_files = false, const std::st
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const bool allowed = system_files ? lower.ends_with(".zip") || lower.ends_with(".nca") || lower=="prod.keys" || lower=="title.keys"
                          : SaveTag(tag) ? lower.ends_with(".zip") || lower.ends_with(".7z") || lower.ends_with(".rar")
-                                        : lower.ends_with(".nsp") || lower.ends_with(".xci") || lower.ends_with(".nro");
+                                        : lower.ends_with(".nsp") || lower.ends_with(".xci") || lower.ends_with(".nro") ||
+                                          lower.ends_with(".nsz") || lower.ends_with(".xcz") || lower.ends_with(".nca");
     if (!allowed) return false;
     const auto stem = lower.substr(0, lower.find('.'));
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
@@ -129,7 +130,9 @@ struct NspUpload::Impl {
     }
     fs::path GamesFor(bool on_developer) const { return on_developer ? DeveloperGames() : games; }
     fs::path PayloadFor(bool on_developer) const {
-        return on_developer ? DeveloperTransfers() / "payload.part" : payload;
+        // Content and game uploads may both be pending on D:, so each keeps its own payload.
+        return on_developer ? (consume ? DeveloperContentTransfers() : DeveloperTransfers()) / "payload.part"
+                            : payload;
     }
     bool OnDeveloper() const { return info.destination == "developer"; }
     fs::path Games() const { return GamesFor(OnDeveloper()); }
@@ -196,7 +199,7 @@ struct NspUpload::Impl {
                 generation = next; file_id = identity; volume = serial;
             } catch (...) {} // Try the independent older checkpoint; never trust a partial JSON write.
         }
-        if (consume && info.phase == "complete") { std::error_code ignored; fs::remove(payload, ignored); }
+        if (consume && info.phase == "complete") { std::error_code ignored; fs::remove(Payload(), ignored); }
         std::error_code absent;
         // Its checkpoints are gone: a payload left on D: is offered for discarding like an internal one.
         if (info.id.empty() && developer && !fs::exists(payload, absent) && fs::exists(PayloadFor(true), absent))

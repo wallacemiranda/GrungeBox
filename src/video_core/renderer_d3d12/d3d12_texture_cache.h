@@ -21,6 +21,7 @@
 #include "video_core/renderer_d3d12/d3d12_border_color.h"
 #include "video_core/renderer_d3d12/d3d12_descriptor_heap.h"
 #include "video_core/renderer_d3d12/d3d12_gc_readback.h"
+#include "video_core/renderer_d3d12/d3d12_reinterpreted_copies.h"
 #include "video_core/renderer_d3d12/d3d12_resource_allocator.h"
 #include "video_core/renderer_d3d12/d3d12_transfer_buffer_pool.h"
 #include "video_core/renderer_d3d12/d3d12_staging_buffer_pool.h"
@@ -133,6 +134,10 @@ public:
     /// Moves the image out of its sparse heap into free space of a fuller one. The caller drops
     /// the image's views: their descriptors name the old resource.
     bool RelocateImage(Image& image);
+    /// The glitch page's array A/B (SetArrayOwnMemory, SetArrayRewrite) on one image, each
+    /// frame while either is on. True when the image moved: the caller drops its views.
+    bool ArrayExperiment(Image& image);
+    [[nodiscard]] bool ArrayExperimentsOn() const noexcept;
     [[nodiscard]] u64 DepthFeedbackCopies() const noexcept { return depth_feedback_copies; }
     bool CanReportMemoryUsage() const { return true; }
     std::optional<size_t> GetSamplerHeapBudget() const { return SamplerHeap::CAPACITY; }
@@ -173,6 +178,9 @@ public:
     /// shader decodes (ASTC) or unswizzles (Image::IsGpuUnswizzled).
     void AccelerateImageUpload(Image& image, const StagingBufferRef& map,
                                std::span<const VideoCommon::SwizzleParameters> swizzles, u32, u32);
+    /// Reads back the finished ASTC array layer probes (ProbeAstcArrayLayers) and reports the
+    /// shapes with misread layers to VideoCommon::ReportAstcArrayMisread. Each frame.
+    void PollAstcArrayProbes();
     void InsertUploadMemoryBarrier() {}
     /// Clears are recorded immediately; nothing is deferred.
     void FlushDeferredClear() {}
@@ -233,6 +241,26 @@ private:
                            u32 src_subresource, const Region2D& dst_region,
                            const Region2D& src_region);
     void EnsureAstcBcScratch(u64 size);
+    /// Before the first upload of an ASTC array recompressed to BC (Auto mode): writes a marker
+    /// block into each layer and level with the copy engine, reads them through the texture unit
+    /// and keeps the result for PollAstcArrayProbes. The upload then overwrites the markers.
+    void ProbeAstcArrayLayers(Image& image);
+    struct AstcArrayProbe {
+        u64 tick;
+        ComPtr<ID3D12Resource> markers;  ///< upload heap, one block per 512 bytes
+        ComPtr<ID3D12Resource> results;  ///< UAV the shader writes
+        ComPtr<ID3D12Resource> readback; ///< results copied for the CPU
+        VideoCommon::ImageInfo info;
+        GPUVAddr gpu_addr;
+        u8 kind; ///< 0 BC1, 1 BC3, 2 BC4
+        u32 salt;
+        u32 width;
+        u32 height;
+        u32 layers;
+        u32 levels;
+    };
+    std::vector<AstcArrayProbe> astc_array_probes;
+    u32 astc_array_probe_count{};
     /// AccelerateImageUpload of a block-linear color image: each band of each level and layer is
     /// unswizzled into a scratch footprint and copied into the image.
     void UnswizzleImageUpload(Image& image, const StagingBufferRef& map,
@@ -340,7 +368,7 @@ public:
     void PreserveGuestBlocks(std::span<const u8> data,
                              std::span<const VideoCommon::BufferImageCopy> copies);
     [[nodiscard]] Image* GuestBlocks() const noexcept {
-        return guest_blocks && !guest_blocks_upload_pending && !reinterpreted_ahead &&
+        return guest_blocks && !guest_blocks_upload_pending && !ReinterpretedAhead() &&
                        guest_blocks_version == write_version
                    ? guest_blocks.get() : nullptr;
     }
@@ -382,6 +410,15 @@ public:
     /// mark (by heap index) and keeps the copy; the old one goes once the GPU is done with it.
     /// False when nothing fits. Views made before the move still name the old resource.
     bool Relocate(const std::vector<bool>& avoid);
+    /// Diagnostic: copies a placed resource into a committed one of its own (false when it
+    /// already is one). Views made before the move still name the old resource.
+    bool MoveToOwnMemory();
+    /// Diagnostic: copies the resource into a scratch resource and back, in place.
+    void RewriteThroughCopy();
+    /// ProbeAstcArrayLayers ran (or was not wanted) for this image.
+    bool layers_probed{};
+    u64 rewritten_version{~u64{}};
+    u32 rewritten_generation{};
     /// An ASTC image the compute shader decodes into RGBA8 (see AccelerateImageUpload).
     [[nodiscard]] bool IsGpuDecoded() const noexcept {
         return gpu_decoded;
@@ -428,7 +465,6 @@ public:
     ID3D12Resource* DiagnosticSliceArray() const noexcept { return slice_array.Get(); }
     ID3D12Resource* DiagnosticVolume() const noexcept { return volume.Get(); }
     ID3D12Resource* DiagnosticCube() const noexcept { return cube.Get(); }
-    ID3D12Resource* DiagnosticReinterpreted() const noexcept { return reinterpreted.Get(); }
     bool IsRescaled() const noexcept { return false; }
     bool ScaleUp(bool = false) { return false; }
     bool ScaleDown(bool = false) { return false; }
@@ -443,7 +479,10 @@ public:
 
     /// One-slice 3D copy of this single-layer 2D image, for shaders that sample it as 3D (D3D12
     /// has no 3D view of a 2D resource). Null when it cannot be made. Created on first use.
+    /// Images wider or taller than 2048 start at their first level that fits (VolumeLevelBias).
     [[nodiscard]] ID3D12Resource* Volume();
+    /// Image level held by the volume's level 0.
+    [[nodiscard]] u32 VolumeLevelBias() const noexcept { return volume_level_bias; }
     /// Copies the texels again if the image was written since the last copy; call before a
     /// draw or dispatch that reads Volume().
     void RefreshVolume();
@@ -465,30 +504,37 @@ public:
     enum class SnapshotCopy : u8 { Failed, Reused, Partial, Full };
     /// A copy of a render target as a view of levels [first_level, first_level + num_levels)
     /// reads it now, read through ImageView::DepthFeedbackHandle: the shared snapshot with those
-    /// levels brought up to date, or for a view of the reinterpreted copy a copy of that, whose
-    /// format the view's SRV takes. Leaves the image in RENDER_TARGET.
-    [[nodiscard]] SnapshotCopy PrepareColorSnapshot(bool reinterpreted_view, s32 first_level,
+    /// levels brought up to date, or for a view of a reinterpreted copy (copy not null) a copy
+    /// of that, whose format the view's SRV takes. Leaves the image in RENDER_TARGET.
+    [[nodiscard]] SnapshotCopy PrepareColorSnapshot(ID3D12Resource* copy, s32 first_level,
                                                     s32 num_levels);
     /// Transition for binding level as a color target: the snapshot of the other levels stays
     /// valid.
     void TransitionColorTarget(s32 level, BarrierBatch* batch);
-    /// The copy PrepareColorSnapshot(true) takes; null before the first.
-    [[nodiscard]] ID3D12Resource* ReinterpretedSnapshot() const noexcept {
-        return reinterpreted_snapshot.Get();
-    }
+    /// The snapshot PrepareColorSnapshot(copy) takes; null before the first.
+    [[nodiscard]] ID3D12Resource* ReinterpretedSnapshot(ID3D12Resource* copy) const noexcept;
     [[nodiscard]] Image* DepthFeedback() const noexcept { return depth_feedback.get(); }
 
     /// This image's texels in another typeless family of the same texel size, for views D3D12
     /// cannot cast to (the guest reads and renders an R32 image as R16G16, Game C's world
-    /// map). A copy through a buffer, created on first use; null when it cannot be made
-    /// (multisampled, or the image already has one in another family).
+    /// map). One copy per family, through a buffer, created on first use and kept in sync
+    /// (ReinterpretSync); null when it cannot be made (multisampled, or
+    /// ReinterpretSync::MAX_COPIES families already).
     [[nodiscard]] ID3D12Resource* Reinterpreted(DXGI_FORMAT family);
+    /// Families the image has copies in, for ViewCast::Request::copies.
+    [[nodiscard]] std::span<const DXGI_FORMAT> ReinterpretedFamilies() const noexcept {
+        return std::span{reinterpreted_families.data(), reinterpreted_sync.Count()};
+    }
     /// Brings the copy up to date and makes it readable; call before a draw or dispatch that
-    /// samples Reinterpreted().
-    void ReadReinterpreted();
+    /// samples it.
+    void ReadReinterpreted(ID3D12Resource* copy);
     /// Brings the copy up to date and makes it a render target. The copy then holds the newest
-    /// texels until the image itself is used again (any Transition copies them back).
-    void RenderToReinterpreted();
+    /// texels until the image or another copy is used (that copies them back first).
+    void RenderToReinterpreted(ID3D12Resource* copy);
+    /// A copy holds texels the image does not have yet.
+    [[nodiscard]] bool ReinterpretedAhead() const noexcept {
+        return reinterpreted_sync.Ahead().has_value();
+    }
 
     u64 allocation_tick{};
 
@@ -527,15 +573,19 @@ private:
                                      std::vector<GcCopy>& plan) const;
     void RecordGcDownload(const StagingBufferRef& map, std::span<const GcCopy> plan);
     /// Copies the texels between the image and its reinterpreted copy through a buffer.
-    void RefreshReinterpreted();
+    void RefreshReinterpreted(std::size_t index);
     void WriteBackReinterpreted();
+    /// Index of a copy in reinterpreted_*; Count() for a resource that is none.
+    [[nodiscard]] std::size_t ReinterpretedIndex(const ID3D12Resource* copy) const noexcept;
     /// Aliasing barrier, transition to the writable state and discard (see needs_placed_init).
     void InitializePlacedResource();
-    void CopyThroughBuffer(ID3D12Resource* src, ID3D12Resource* dst);
+    /// Copies every subresource of dst from src, src_first_level levels down in src (only for
+    /// single-layer sources when non-zero).
+    void CopyThroughBuffer(ID3D12Resource* src, ID3D12Resource* dst, u32 src_first_level = 0);
     Image* EnsureGuestBlocks();
     bool HasGuestBlocks(const VideoCommon::ImageCopy& copy) const;
     void IncludeGuestBlocks(const VideoCommon::ImageCopy& copy);
-    void TransitionReinterpreted(D3D12_RESOURCE_STATES next);
+    void TransitionReinterpreted(std::size_t index, D3D12_RESOURCE_STATES next);
     /// Hash and transparency of a CPU-decoded upload (first ones only), to compare machines.
     void LogConvertedUpload(const u8* data, const CopyLayout& layout,
                             const VideoCommon::BufferImageCopy& copy) const;
@@ -601,17 +651,22 @@ private:
     ComPtr<ID3D12Resource> volume;
     D3D12_RESOURCE_STATES volume_state{D3D12_RESOURCE_STATE_COMMON};
     u64 volume_version{};
+    /// Image levels above the volume's top (3D textures stop at 2048 texels a side).
+    u32 volume_level_bias{};
+    /// The image has no valid 3D layout (format or size); Volume() stays null.
+    bool volume_unsupported{};
     ComPtr<ID3D12Resource> cube;
     D3D12_RESOURCE_STATES cube_state{D3D12_RESOURCE_STATE_COMMON};
     u64 cube_version{};
-    ComPtr<ID3D12Resource> reinterpreted;
-    D3D12_RESOURCE_STATES reinterpreted_state{D3D12_RESOURCE_STATE_COMMON};
-    u64 reinterpreted_version{};
-    /// The copy was rendered to and the image does not have those texels yet.
-    bool reinterpreted_ahead{};
-    /// PrepareColorSnapshot of the reinterpreted copy, in its format; kept in a shader resource
-    /// state between snapshots.
-    ComPtr<ID3D12Resource> reinterpreted_snapshot;
+    /// Copies in other typeless families (Reinterpreted), indexed as reinterpreted_sync's.
+    using ReinterpretedArray = std::array<ComPtr<ID3D12Resource>, ReinterpretSync::MAX_COPIES>;
+    ReinterpretedArray reinterpreted;
+    std::array<DXGI_FORMAT, ReinterpretSync::MAX_COPIES> reinterpreted_families{};
+    std::array<D3D12_RESOURCE_STATES, ReinterpretSync::MAX_COPIES> reinterpreted_states{};
+    /// PrepareColorSnapshot of each copy, in its format; kept in a shader resource state
+    /// between snapshots.
+    ReinterpretedArray reinterpreted_snapshots;
+    ReinterpretSync reinterpreted_sync;
 };
 
 class ImageView : public VideoCommon::ImageViewBase {
@@ -643,8 +698,9 @@ public:
         return uav;
     }
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE RenderTarget() const noexcept { return rtv; }
-    /// The RTV is on the image's reinterpreted copy (Image::RenderToReinterpreted before drawing).
-    [[nodiscard]] bool RenderTargetOnCopy() const noexcept { return rtv_on_copy; }
+    /// The image's reinterpreted copy the RTV is on (Image::RenderToReinterpreted before
+    /// drawing); null when it is on the image.
+    [[nodiscard]] ID3D12Resource* RenderTargetCopy() const noexcept { return rtv_copy; }
     /// Readies the image for RenderTarget(): the copy or the image itself as a render target.
     void PrepareRender() const;
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE DepthStencil() const noexcept { return dsv; }
@@ -673,6 +729,10 @@ public:
     /// image (Image::ReadReinterpreted).
     [[nodiscard]] bool ReadsReinterpretedCopy() const noexcept {
         return srv_resource && srv_resource != image;
+    }
+    /// The image's reinterpreted copy its SRVs read; null when they read the image.
+    [[nodiscard]] ID3D12Resource* ReinterpretedCopy() const noexcept {
+        return ReadsReinterpretedCopy() ? srv_resource : nullptr;
     }
 
     /// Records what reading Handle(texture_type) needs first (a 3D image read as a 2D array
@@ -726,7 +786,7 @@ private:
     TextureCacheRuntime* runtime{};
     SlotVector<Image>* slot_images{};
     ID3D12Resource* image{};
-    /// The resource the SRVs read: image, or the image's reinterpreted copy.
+    /// The resource the SRVs read: image, or one of the image's reinterpreted copies.
     ID3D12Resource* srv_resource{};
     SrvParams srv_params{};
     Shader::TextureType natural_type{Shader::TextureType::Color2D};
@@ -737,7 +797,7 @@ private:
     mutable D3D12_CPU_DESCRIPTOR_HANDLE multisample_srv{};
     D3D12_CPU_DESCRIPTOR_HANDLE uav{};
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
-    bool rtv_on_copy{};
+    ID3D12Resource* rtv_copy{};
     D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_read_only{};
     u32 buffer_size{};
@@ -748,6 +808,13 @@ class ImageAlloc : public VideoCommon::ImageAllocBase {};
 /// Whether block-compressed 2D arrays are decoded on the CPU (the default; boot.cfg
 /// "bc_arrays=native" keeps them compressed). Applies to images created from now on.
 void SetBcArrayDecode(bool enabled);
+
+/// Which block-compressed 3D textures are decoded on the CPU like 2D arrays: 0 none (the
+/// default), 1 BC6H only (boot.cfg "bc_3d=hdr"), 2 all ("bc_3d=decode"). The Series' texture
+/// unit may read their depth slices from another place than the copy engine wrote, as it does
+/// with the layers of BC 2D arrays. Unsigned BC6H volumes are held as R11G11B10. Applies to
+/// images created from now on.
+void SetBc3dDecode(u8 mode);
 
 /// Whether ASTC images kept as RGBA8 are decoded by the compute shader (the default) rather than
 /// the CPU. Applies to images created from now on.
@@ -782,6 +849,11 @@ struct HeapCompactionStats {
     u64 bytes;
 };
 [[nodiscard]] HeapCompactionStats GetHeapCompactionStats() noexcept;
+/// Diagnostic A/B for large compressed texture arrays (8+ layers), glitch hunt page:
+/// own_memory moves each into a committed resource of its own; rewrite copies each out and back
+/// in place once per content version.
+void SetArrayOwnMemory(bool enabled);
+void SetArrayRewrite(bool enabled);
 /// Texture memory above which clean textures are evicted before the app runs short (0: none).
 void SetTextureMemoryCap(u64 bytes);
 /// Free app memory the textures leave alone; the cap grows into the headroom above it (0: off).
@@ -893,9 +965,13 @@ public:
     [[nodiscard]] u32 ColorLayers(size_t index) const noexcept {
         return index < NUM_RT ? color_layers[index] : 0;
     }
-    /// Whether a render target's RTV is on the image's reinterpreted copy.
+    /// Whether a render target's RTV is on one of the image's reinterpreted copies.
     [[nodiscard]] bool ColorOnCopy(size_t index) const noexcept {
-        return index < NUM_RT && (copy_colors >> index & 1U) != 0;
+        return ColorCopy(index) != nullptr;
+    }
+    /// The reinterpreted copy a render target's RTV is on; null when it is on the image.
+    [[nodiscard]] ID3D12Resource* ColorCopy(size_t index) const noexcept {
+        return index < NUM_RT ? color_copies[index] : nullptr;
     }
     [[nodiscard]] VideoCommon::SubresourceBase DepthBase() const noexcept { return depth_base; }
     [[nodiscard]] u32 DepthLayers() const noexcept { return depth_layers; }
@@ -934,7 +1010,8 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE depth_read_only{};
     u32 num_colors{};
     u32 missing_colors{};
-    u32 copy_colors{}; ///< render targets whose RTV is on the image's reinterpreted copy
+    /// Per render target, the reinterpreted copy its RTV is on (null: the image).
+    std::array<ID3D12Resource*, NUM_RT> color_copies{};
     VideoCommon::Extent2D extent{};
     bool has_stencil{};
     bool is_rescaled{};

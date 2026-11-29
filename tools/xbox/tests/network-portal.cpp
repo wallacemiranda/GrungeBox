@@ -46,6 +46,10 @@ int main(int argc,char** argv) {
     Check(!portal.Start("8.8.8.8", static_cast<unsigned short>(port)), "reject public binding");
     Check(portal.Start("127.0.0.1", static_cast<unsigned short>(port)), "start loopback harness");
     const auto initial = portal.Status();
+    Check(Jadyx::PortalPairingLink(initial) == initial.url + "/#pair=" + initial.code, "pairing link carries the code in the fragment");
+    Check(Jadyx::PortalPairingLink(initial, "nextendo") == initial.url + "/#pair=" + initial.code + "&open=nextendo", "pairing link opens a tab");
+    { auto expired = initial; expired.code_expired = true; Check(Jadyx::PortalPairingLink(expired).empty(), "no pairing link once the code expired"); }
+    Check(Jadyx::PortalPairingLink(Jadyx::PortalStatus{}).empty(), "no pairing link while stopped");
     Check(initial.port == port && initial.error == Jadyx::PortalError::None, "status carries the bound port");
     Jadyx::NetworkPortal occupied;
     Check(!occupied.Start("127.0.0.1", static_cast<unsigned short>(port)) &&
@@ -87,7 +91,13 @@ int main(int argc,char** argv) {
     const auto page = client.Get("/");
     if (Status(page) != 200) std::fprintf(stderr, "HTTP page status=%d transport=%d\n", Status(page), static_cast<int>(page.error()));
     // Four digits turn up in any page by chance; the page being the fixed one is what keeps the code out.
-    Check(Status(page) == 200 && page->body == Jadyx::PortalWeb::Page, "page never contains pairing secret");
+    Check(Status(page) == 200 && page->body == Jadyx::PortalWeb::ServedPage(), "page never contains pairing secret");
+    // Served = the fixed page with only its own version filled in.
+    auto expected = std::string{Jadyx::PortalWeb::Page};
+    const auto mark = expected.find(Jadyx::PortalWeb::PageVersionMark);
+    Check(mark != std::string::npos && expected.find(Jadyx::PortalWeb::PageVersionMark, mark + 1) == std::string::npos &&
+          expected.replace(mark, Jadyx::PortalWeb::PageVersionMark.size(), Jadyx::PortalWeb::PageVersion()) == page->body &&
+          Jadyx::PortalWeb::PageVersion().size() == 16, "page carries only its own version");
     Check(page->get_header_value("Cache-Control") == "no-store" &&
           !page->get_header_value("Content-Security-Policy").empty(), "page security headers");
     Check(Status(client.Get("/api/v1/status")) == 401, "anonymous status rejected");

@@ -78,6 +78,7 @@ add_library(
     fs/path_util.h
     permafrost.cpp
     permafrost.h
+    log_throttle.h
     hash.h
     heap_tracker.cpp
     heap_tracker.h
@@ -101,6 +102,7 @@ add_library(
     multi_level_page_table.cpp
     multi_level_page_table.h
     overflow.h
+    page_run.h
     page_table.cpp
     page_table.h
     param_package.cpp
@@ -128,6 +130,10 @@ add_library(
     socket_types.h
     sparse_large_vector.cpp
     sparse_large_vector.h
+    semaphore_trace.cpp
+    semaphore_trace.h
+    stall_watch.cpp
+    stall_watch.h
     stb.cpp
     stb.h
     steady_clock.cpp

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -20,21 +21,28 @@
 #include <winrt/Windows.Gaming.Input.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Storage.h>
+#include <winrt/Windows.UI.Core.h>
 #include "common/logging.h"
 #include "jadyx/cheats/cheats_view.h"
 #include "jadyx/library/game_library.h"
 #include "jadyx/library/play_history.h"
 #include "jadyx/library/game_options_page.h"
+#include "jadyx/library/controller_sections.h"
 #include "jadyx/library/library_layout.h"
 #include "jadyx/content/content_view.h"
 #include "jadyx/storage/storage_path.h"
 #include "jadyx/mods/mods_view.h"
 #include "jadyx/i18n/localization.h"
+#include "jadyx/storage/network_portal.h"
+#include "jadyx/network/room_ping.h"
+#include "jadyx/ui/qr_code.h"
 #include "jadyx/ui/ui_painter.h"
 #include "jadyx/ui/text_entry_panel.h"
 #include "jadyx/ui/tween.h"
 #include "jadyx/ui/ui_text.h"
 #include "jadyx/input/uwp_input.h"
+#include "jadyx/input/dsu_client.h"
+#include "jadyx/input/dsu_text.h"
 
 namespace Jadyx {
 using Microsoft::WRL::ComPtr;
@@ -50,6 +58,27 @@ std::wstring KeysValue(const FileSetupStatus& status) {
 std::wstring FirmwareValue(const FileSetupStatus& status) {
     return status.versions.firmware.empty() ? I18n::Format(T::FirmwareFiles, {std::to_wstring(status.firmware_files)}) :
         I18n::Format(T::FirmwareVersion, {std::wstring{winrt::to_hstring(status.versions.firmware)}});
+}
+/// The gyro's shake button by the Xbox pad's names, as the in-game menu shows it.
+std::wstring ShakeButtonName(MotionShakeButton button, MotionSource source) {
+    switch (button) {
+    case MotionShakeButton::LB: return L"LB";
+    case MotionShakeButton::RB: return L"RB";
+    case MotionShakeButton::LT: return L"LT";
+    case MotionShakeButton::RT: return L"RT";
+    case MotionShakeButton::StickClick: break;
+    }
+    return std::wstring{Tr(source == MotionSource::Mouse ? T::GyroShakeRightStickClick : T::GyroShakeStickClick)};
+}
+/// What moves the gyro, as Settings > Controller > Gyro names it.
+std::wstring GyroSourceName(MotionSource source) {
+    return std::wstring{Tr(source == MotionSource::Phone ? T::GyroPhone :
+                           source == MotionSource::Mouse ? T::MousePage :
+                           source == MotionSource::LeftStick ? T::GyroStickLeft : T::GyroStickRight)};
+}
+/// What the mouse does, as Settings > Controller > Mouse names it.
+T MouseUseName(MouseUse use) {
+    return use == MouseUse::Gyro ? T::GyroPage : use == MouseUse::RightStick ? T::GyroStickRight : T::MouseUseOff;
 }
 } // namespace
 // The launcher owns a small D3D11/Direct2D surface only while selecting a game.
@@ -75,8 +104,26 @@ public:
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        winrt::check_hresult(factory->CreateSwapChainForCoreWindow(device.Get(),
-            static_cast<IUnknown*>(window), &desc, nullptr, &swapchain));
+        // The window may still be bound to the launch splash's swapchain: when a game fails to
+        // load at once, the splash is released just before this and DXGI lets the window go on
+        // this (the UI) thread's event pump. Pump and retry for up to a second.
+        HRESULT created = E_FAIL;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            created = factory->CreateSwapChainForCoreWindow(device.Get(),
+                static_cast<IUnknown*>(window), &desc, nullptr, &swapchain);
+            if (SUCCEEDED(created)) {
+                if (attempt > 0) {
+                    LOG_INFO(Frontend, "Library: window free after {} retries", attempt);
+                }
+                break;
+            }
+            winrt::Windows::UI::Core::CoreWindow core{nullptr};
+            winrt::copy_from_abi(core, window);
+            core.Dispatcher().ProcessEvents(
+                winrt::Windows::UI::Core::CoreProcessEventsOption::ProcessAllIfPresent);
+            ::Sleep(25);
+        }
+        winrt::check_hresult(created);
         ComPtr<ID2D1Factory1> d2d;
         winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                                               IID_PPV_ARGS(&d2d)));
@@ -156,6 +203,7 @@ public:
         // The backdrop moves on its own while it shows (AmbientDue).
         ambient = !management && !configuration.network_screen && !backdrop_now.empty();
         last_frame = now;
+        online_pulse = false; // The header sets it again while it marks the room.
         if(configuration.confirm_import){
             rows_shown=false;
             Type(Tr(T::SystemImportReview),TypeRole::HeadlineLarge,80,80,1120,Palette::Text);
@@ -175,6 +223,11 @@ public:
             DrawNetworkConnection(configuration);
         } else if (management) {
             rows_shown = false;
+        } else if (view.tab == LibraryTab::Online) {
+            rows_shown = false;
+            // Like Settings: its own page over the dimmed art.
+            Round(0, 0, 1280, 720, 0, Palette::Canvas, 0.62f);
+            DrawOnline(view, now);
         } else if (view.tab == LibraryTab::Settings) {
             rows_shown = false;
             // Settings dims the art further: its own page, not a dialog over the library.
@@ -202,6 +255,10 @@ public:
             DrawFooter(view);
         }
         // On the Settings tab the controller's rows are its page; only the device list floats.
+        // New room messages on the other tabs: a card under the header, top right.
+        if (view.tab != LibraryTab::Online && !view.online.toast.empty() && !management)
+            ChatNotice(view.online.toast, view.online.toast_more, Tr(T::ChatTitle), Tr(T::ChatAnswerOnline),
+                       1280 - LibraryLayout::Margin - ChatNoticeWidth, 104);
         if (view.controller_panel && view.tab != LibraryTab::Settings) DrawControllerPanel(view);
         else if (view.controller_panel && panel.expanded) DrawControllerChoices(view, true);
         if (panel.keyboard.open) {
@@ -223,7 +280,9 @@ public:
         } else if (panel.pad_picker.open) {
             DrawPadPicker(panel.pad_picker, panel.notice);
         }
-        if (configuration.open && view.system.open && view.system.name_editor) DrawNameEditor(view.system);
+        if (view.system.name_editor && ((configuration.open && view.system.open) || view.tab == LibraryTab::Online ||
+                                        view.system.editor_purpose == EditorPurpose::DsuAddress))
+            DrawNameEditor(view.system);
         if (management) {
             DrawGameOptions(view.game_options);
             // The library owns the header. Pages replace its content, never its chrome.
@@ -231,7 +290,8 @@ public:
             DrawHeader(view, now);
         }
         if (!view.system.updates_open && !management && !configuration.network_screen && !configuration.open &&
-            view.tab != LibraryTab::Settings && !view.controller_panel && !view.missing_content && !panel.BindingEditorOpen()) {
+            view.tab != LibraryTab::Settings && view.tab != LibraryTab::Online && !view.controller_panel &&
+            !view.missing_content && !panel.BindingEditorOpen()) {
             if (view.system.updated) DrawUpdatedNotice(view.system.update.installed);
             else if (view.system.update.notice && view.system.update.release) DrawUpdateNotice(*view.system.update.release);
         }
@@ -431,9 +491,10 @@ public:
         }
         DrawUpdatesFooter(!actions.empty());
     }
-    void InvalidateCovers() { covers.clear(); pictures.clear(); backdrops.clear(); backdrop_now.clear(); backdrop_before.clear(); }
+    void InvalidateCovers() { avatar_source.reset(); avatar_bitmap.Reset(); covers.clear(); pictures.clear(); backdrops.clear(); backdrop_now.clear(); backdrop_before.clear(); }
     bool Animating() const {
-        return animating || (ambient && Tween::Clock::now() - last_frame >= AmbientFrame);
+        const auto since = Tween::Clock::now() - last_frame;
+        return animating || (ambient && since >= AmbientFrame) || (online_pulse && since >= PulseFrame);
     }
     LibraryTarget HitAt(float x, float y) const {
         // Drawn last is on top: the header over the rows scrolling under it.
@@ -505,6 +566,40 @@ private:
             AddHit(places[i].x, y, places[i].width, height, hit, i);
         }
     }
+    /// The Online tab's mark, so the room is not forgotten on the other tabs: a green dot that
+    /// breathes beside its label while the console is in a room, white and blinking while it joins,
+    /// amber when the room dropped it.
+    void DrawOnlineMark(const LibraryView& view, const std::vector<std::wstring_view>& tabs, float left,
+                        Tween::Clock::time_point now) {
+        constexpr unsigned Live = 0x5ad08a;
+        const auto& status = view.online.status;
+        // In an Eden room, or on Nextendo with the account ready: the same live dot.
+        const bool joined = status.phase == Online::Phase::Joined || NextendoLiveNow(view.online.nx);
+        const bool joining = status.phase == Online::Phase::Joining;
+        const bool dropped = status.phase == Online::Phase::Idle && (status.failure == Online::Failure::LostConnection ||
+                                                                     status.failure == Online::Failure::Kicked);
+        online_pulse = joined || joining;
+        if (!joined && !joining && !dropped) return;
+        const auto index = static_cast<std::size_t>(LibraryLayout::LibraryTab::Online);
+        float x = left + SegmentInset;
+        for (std::size_t i = 0; i < index; ++i) x += MeasureType(tabs[i], TypeRole::LabelLarge) + 2 * SegmentPad;
+        const float label = MeasureType(tabs[index], TypeRole::LabelLarge);
+        const float cx = x + SegmentPad + label + 8, cy = LibraryLayout::HeaderTop + LibraryLayout::HeaderButtonHeight / 2;
+        const float seconds = std::chrono::duration<float>(now - ambient_epoch).count();
+        constexpr float r = 3.5f;
+        if (joined) {
+            // A halo that grows and fades every 2.4 s, under a steady dot.
+            const float t = std::fmod(seconds, 2.4f) / 2.4f;
+            const float halo = r + 5 * t;
+            Round(cx - halo, cy - halo, 2 * halo, 2 * halo, halo, Live, 0.45f * (1 - t));
+            Round(cx - r, cy - r, 2 * r, 2 * r, r, Live);
+        } else if (joining) {
+            const float t = 0.5f + 0.5f * std::sin(6.2831853f * seconds);
+            Round(cx - r, cy - r, 2 * r, 2 * r, r, Palette::Text, 0.3f + 0.7f * t);
+        } else {
+            Round(cx - r, cy - r, 2 * r, 2 * r, r, Palette::Warning);
+        }
+    }
     /// The wordmark; the tabs in the middle; the controller, the time and the user at the right.
     void DrawHeader(const LibraryView& view, Tween::Clock::time_point now) {
         using namespace LibraryLayout;
@@ -515,7 +610,7 @@ private:
         const float mark = Margin + grunge + 1 + MeasureType(L"BOX", TypeRole::HeadlineSmall) + 14;
         Type(view.panel.xbox ? L"SERIES X|S" : L"PC", TypeRole::Caps, mark, HeaderTop + 13, 160, Palette::TextSecondary);
         // The tabs, with the bumpers that switch them at their ends.
-        const std::vector<std::wstring_view> tabs{Tr(T::TabHome), Tr(T::TabLibrary), Tr(T::TabSettings)};
+        const std::vector<std::wstring_view> tabs{Tr(T::TabHome), Tr(T::TabLibrary), Tr(T::Online), Tr(T::TabSettings)};
         const auto active = static_cast<std::size_t>(view.tab);
         if (header_shown) tab_slide.Set(static_cast<float>(active), now);
         else tab_slide.Snap(static_cast<float>(active));
@@ -523,6 +618,7 @@ private:
         const float width = SegmentedWidth(tabs);
         const float left = (1280 - width) / 2;
         Segmented(tabs, left, HeaderTop, HeaderButtonHeight, tab_slide.Value(now), active, false, LibraryHit::Tab);
+        DrawOnlineMark(view, tabs, left, now);
         const float middle = HeaderTop + HeaderButtonHeight / 2;
         const bool keyboard = prompt_family == PromptFamily::Keyboard;
         const bool nintendo = prompt_family == PromptFamily::Nintendo;
@@ -534,21 +630,36 @@ private:
             Badge(next, left + width + 10 + BadgeWidth(next) / 2, middle, Palette::TextSecondary);
         }
         // Right to left: the user, a hairline, the time and the controller (pressing it opens its panel).
-        const std::wstring_view name = view.system.settings.user_name.empty()
-                                           ? DefaultUserName
-                                           : std::wstring_view{view.system.settings.user_name};
+        // On Nextendo with an account the user is that account: its name and picture.
+        const auto& nx = view.online.nx;
+        const bool nextendo_user = nx.preferences.use_nextendo && NextendoSignedIn(nx) &&
+                                   !(nx.view.display_name.empty() && nx.view.username.empty());
+        const std::wstring nextendo_name =
+            nextendo_user ? OnlineWiden(!nx.view.display_name.empty() ? nx.view.display_name : nx.view.username)
+                          : std::wstring{};
+        const std::wstring_view name = nextendo_user                              ? std::wstring_view{nextendo_name}
+                                       : view.system.settings.user_name.empty() ? DefaultUserName
+                                                                                : std::wstring_view{view.system.settings.user_name};
         const float name_width = std::min(MeasureType(name, TypeRole::LabelLarge) + 2, 150.0f);
         float right = 1280 - Margin - name_width;
         Type(name, TypeRole::LabelLarge, right, middle - 10, name_width, Palette::Text);
         right -= 10 + 30;
-        Round(right, middle - 15, 30, 30, 15, Palette::Graphite);
-        Outline(right + 0.5f, middle - 14.5f, 29, 29, 14.5f, 0xffffff, 0.2f);
-        Type(Upper(name.substr(0, 1)), TypeRole::LabelLarge, right, middle - 10, 30, Palette::Text, 1,
-             TextAlign::Center);
+        if (auto* picture = nextendo_user ? AvatarBitmap(nx.avatar) : nullptr) {
+            const bool live = nx.view.phase == Network::Nextendo::Phase::Ready;
+            RoundPicture(picture, right, middle - 15, 30);
+            Outline(right + 0.5f, middle - 14.5f, 29, 29, 14.5f, live ? NextendoLive : 0xffffff, live ? 0.9f : 0.2f);
+        } else {
+            Round(right, middle - 15, 30, 30, 15, Palette::Graphite);
+            Outline(right + 0.5f, middle - 14.5f, 29, 29, 14.5f, 0xffffff, 0.2f);
+            Type(Upper(name.substr(0, 1)), TypeRole::LabelLarge, right, middle - 10, 30, Palette::Text, 1,
+                 TextAlign::Center);
+        }
         right -= 16;
         Round(right, middle - 11, 1, 22, 0, 0xffffff, 0.18f);
-        wchar_t clock[32]{};
-        if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, clock, 32) > 0) {
+        SYSTEMTIME time_of_day{};
+        GetLocalTime(&time_of_day);
+        const auto clock = FormatClock(time_of_day.wHour, time_of_day.wMinute, view.system.settings.clock_24h);
+        {
             const float clock_width = MeasureType(clock, TypeRole::LabelLarge) + 2;
             right -= 16 + clock_width;
             Type(clock, TypeRole::LabelLarge, right, middle - 10, clock_width, Palette::Text);
@@ -905,10 +1016,15 @@ private:
         const bool game = !view.loading && view.selected < entries.size();
         // Only what a press does here: moving with the d-pad and the tabs' bumpers (shown on
         // the header) go without saying.
+        if (view.tab == LibraryTab::Online) {
+            DrawOnlineFooter(view, x, y);
+            return;
+        }
         if (view.tab == LibraryTab::Settings) {
             const auto& configuration = view.configuration;
             const bool change = view.system.open || view.graphics.open || view.controller_panel;
             x += ControlPrompt(Navigation::Play, Tr(change ? T::Change : T::Open), x, y);
+            if (view.graphics.open) x += ControlPrompt(Navigation::Refresh, Tr(T::GraphicsReset), x, y);
             ControlPrompt(Navigation::Back, Tr(configuration.busy ? T::Cancel : T::Back), x, y);
             // The version is on the page's kicker; its notices take the corner.
             std::wstring notice;
@@ -1307,7 +1423,8 @@ private:
     /// Space is Y on a pad; it has no packaged glyph and is drawn natively like AddFolder (X).
     /// The first five have packaged glyphs; the others are drawn natively (UiPainter::ButtonGlyph).
     /// Pin and Rescan are the library's Y and X (Refresh and AddFolder elsewhere).
-    enum class Navigation : unsigned { Play, Explore, Settings, Options, Back, AddFolder, Space, Refresh, Tabs, Pin, Rescan };
+    enum class Navigation : unsigned { Play, Explore, Settings, Options, Back, AddFolder, Space, Refresh, Tabs, Pin, Rescan,
+                                       Triggers }; ///< Triggers: LT/RT (PgUp/PgDn), a page's own views.
     using ConfigurationIcon = UiIcon;
     /// One row of a settings category, as the right side of the Settings tab shows it.
     struct SettingsRow {
@@ -1329,7 +1446,17 @@ private:
     std::vector<SettingsRow> SettingsRows(const LibraryView& view, std::size_t category) {
         using Kind = SettingsRow::Kind;
         std::vector<SettingsRow> rows;
-        if (category == HomeSystem) {
+        if (category == HomeSystem && view.system.stats_open) {
+            // Performance statistics' own rows (system_page.h).
+            const auto& settings = view.system.settings;
+            for (const StatsRow row : StatsRows(settings.stats)) {
+                SettingsRow item{Kind::Toggle, std::wstring{Tr(StatsRowTitle(row))}, StatsRowHint(settings, row),
+                                 StatsRowValue(settings, row)};
+                if (row == StatsRow::Profile || row == StatsRow::TextSize) item.kind = Kind::Choice;
+                else item.on = StatsRowOn(settings, row);
+                rows.push_back(std::move(item));
+            }
+        } else if (category == HomeSystem) {
             for (std::size_t i = 0; i < SystemPage::RowCount; ++i) {
                 const auto row = static_cast<SystemPage::Row>(i);
                 const auto& settings = view.system.settings;
@@ -1340,71 +1467,164 @@ private:
                 case SystemPage::Updates: item.kind = Kind::Open; break;
                 case SystemPage::ClearCache: item.kind = Kind::Open; break;
                 case SystemPage::MiiEditor: item.kind = Kind::Open; break;
+                case SystemPage::SurroundSound: item.kind = Kind::Toggle; item.on = settings.surround_sound; break;
                 case SystemPage::AdultMods: item.kind = Kind::Toggle; item.on = settings.show_adult_mods; break;
-                case SystemPage::PerformanceStats: item.kind = Kind::Toggle; item.on = settings.show_performance_stats; break;
+                case SystemPage::PerformanceStats: item.kind = Kind::Open; break;
                 case SystemPage::PulseSessions: item.kind = Kind::Toggle; item.on = settings.pulse_sessions; break;
                 case SystemPage::PlayTime: item.kind = Kind::Toggle; item.on = settings.track_play_time; break;
-                case SystemPage::MultipleControllers: item.kind = Kind::Toggle; item.on = settings.multiple_controllers; break;
                 case SystemPage::OfflineMode: item.kind = Kind::Toggle; item.on = settings.offline_mode; break;
                 default: break;
                 }
                 rows.push_back(std::move(item));
             }
         } else if (category == HomeGraphics) {
-            for (std::size_t i = 0; i < GraphicsRowCount; ++i) {
-                const auto row = static_cast<GraphicsRow>(i);
+            // The sections, or the open one's rows (graphics_page.h).
+            const auto section = view.graphics.open ? view.graphics.cursor.section : std::nullopt;
+            if (!section) {
+                for (const GraphicsSection entry : GraphicsSections(false))
+                    rows.push_back({Kind::Open, std::wstring{Tr(GraphicsSectionTitle(entry))},
+                                    std::wstring{Tr(GraphicsSectionHint(entry))}, {}});
+                return rows;
+            }
+            for (const GraphicsRow row : GraphicsSectionRows(*section, false)) {
                 const auto& settings = view.graphics.settings;
-                SettingsRow item{Kind::Choice, std::wstring{Tr(GraphicsRowTitle(row))},
-                                 std::wstring{Tr(GraphicsRowHint(row))}, GraphicsRowValue(settings, row)};
+                SettingsRow item{Kind::Choice, std::wstring{Tr(GraphicsRowTitle(row))}, GraphicsRowHint(row),
+                                 GraphicsRowValue(settings, row)};
                 if (row == GraphicsRow::FrameGen) { item.kind = Kind::Toggle; item.on = settings.frame_gen; }
                 if (row == GraphicsRow::AsyncRecord) { item.kind = Kind::Toggle; item.on = settings.async_record; }
                 if (row == GraphicsRow::CpuWriteQueue) { item.kind = Kind::Toggle; item.on = settings.cpu_write_queue; }
+                if (row == GraphicsRow::GpuFastPaths) { item.kind = Kind::Toggle; item.on = settings.gpu_fast_paths; }
+                if (row == GraphicsRow::FixedCoreMap) { item.kind = Kind::Toggle; item.on = settings.fixed_core_map; }
                 rows.push_back(std::move(item));
             }
         } else if (category == HomeControllers) {
-            // As the controller panel: device, type, A/B/X/Y, dead zone, keyboard, controller mapping.
-            const auto& options = view.options;
-            const auto& panel = view.panel;
-            const auto label = ControllerLabel(panel.devices, options.controller_id);
-            rows.push_back({Kind::Open, std::wstring{Tr(T::ControllerDevice)}, {},
-                            options.controller_id.empty() ? I18n::Format(T::AutomaticValue, {label}) : label});
-            rows.push_back({Kind::Choice, std::wstring{Tr(T::ControllerSeenAs)}, {},
-                            std::wstring{Tr(ControllerStyleText(options.style))}});
-            const auto active = SelectController(panel.devices, options.controller_id);
-            if (active && panel.devices[*active].bindings) {
-                rows.push_back({Kind::Value, std::wstring{Tr(T::FaceButtons)}, {},
-                                std::wstring{Tr(T::FaceButtonsMapped)}});
-            } else if (active && panel.devices[*active].nintendo) {
-                rows.push_back({Kind::Value, std::wstring{Tr(T::FaceButtons)}, {},
-                                std::wstring{Tr(T::NintendoFaceButtons)}});
-            } else {
-                SettingsRow face{Kind::Segments, std::wstring{Tr(T::FaceButtons)}};
-                face.segments = {std::wstring{Tr(T::ByLetter)}, std::wstring{Tr(T::ByPosition)}};
-                face.on_segment = options.swap_face_buttons ? 1 : 0;
-                rows.push_back(std::move(face));
+            if (view.controller_section == 0) {
+                // As the controller panel: device, type, A/B/X/Y, dead zone, keyboard, controller mapping,
+                // then the entries of the sections.
+                const auto& options = view.options;
+                const auto& panel = view.panel;
+                const auto label = ControllerLabel(panel.devices, options.controller_id);
+                rows.push_back({Kind::Open, std::wstring{Tr(T::ControllerDevice)}, {},
+                                options.controller_id.empty() ? I18n::Format(T::AutomaticValue, {label}) : label});
+                rows.push_back({Kind::Choice, std::wstring{Tr(T::ControllerSeenAs)}, {},
+                                std::wstring{Tr(ControllerStyleText(options.style))}});
+                const auto active = SelectController(panel.devices, options.controller_id);
+                if (active && panel.devices[*active].bindings) {
+                    rows.push_back({Kind::Value, std::wstring{Tr(T::FaceButtons)}, {},
+                                    std::wstring{Tr(T::FaceButtonsMapped)}});
+                } else if (active && panel.devices[*active].nintendo) {
+                    rows.push_back({Kind::Value, std::wstring{Tr(T::FaceButtons)}, {},
+                                    std::wstring{Tr(T::NintendoFaceButtons)}});
+                } else {
+                    SettingsRow face{Kind::Segments, std::wstring{Tr(T::FaceButtons)}};
+                    face.segments = {std::wstring{Tr(T::ByLetter)}, std::wstring{Tr(T::ByPosition)}};
+                    face.on_segment = options.swap_face_buttons ? 1 : 0;
+                    rows.push_back(std::move(face));
+                }
+                // The dead zone's three steps (library_session_pages.cpp, Zone).
+                SettingsRow zone{Kind::Segments, std::wstring{Tr(T::DeadZone)}};
+                zone.segments = {L"8%", L"12%", L"18%"};
+                zone.on_segment = options.deadzone < 0.10f ? 0 : options.deadzone < 0.15f ? 1 : 2;
+                rows.push_back(std::move(zone));
+                rows.push_back({Kind::Open, std::wstring{Tr(T::SetUpKeyboard)}});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::SetUpPadMap)}});
             }
-            // The dead zone's three steps (library_session_pages.cpp, Zone).
-            SettingsRow zone{Kind::Segments, std::wstring{Tr(T::DeadZone)}};
-            zone.segments = {L"8%", L"12%", L"18%"};
-            zone.on_segment = options.deadzone < 0.10f ? 0 : options.deadzone < 0.15f ? 1 : 2;
-            rows.push_back(std::move(zone));
-            rows.push_back({Kind::Open, std::wstring{Tr(T::SetUpKeyboard)}});
-            rows.push_back({Kind::Open, std::wstring{Tr(T::SetUpPadMap)}});
-            // The right stick (a game can keep its own from the in-game menu).
+            // The sections' entries on the main page, or one section's rows (controller_sections.h);
+            // every section but the gyro's can also be a game's own from its in-game menu.
+            const auto& options = view.options;
             const auto& stick = options.right_stick;
+            const bool mouse = MousePresent();
+            const auto mouse_use = MouseUseOf(options.motion_source, stick.mouse);
+            const auto percent = [](int value) { return std::to_wstring(value) + L"%"; };
             const auto toggle = [&](T title, bool on) {
                 SettingsRow row{Kind::Toggle, std::wstring{Tr(title)}};
                 row.on = on;
                 row.value = std::wstring{Tr(on ? T::Yes : T::No)};
                 rows.push_back(std::move(row));
             };
-            toggle(T::RightStickInvertX, stick.invert_x);
-            toggle(T::RightStickInvertY, stick.invert_y);
-            rows.push_back({Kind::Choice, std::wstring{Tr(T::RightStickSensitivity)}, {},
-                            std::to_wstring(stick.stick_sensitivity) + L"%"});
-            toggle(T::RightStickMouse, stick.mouse);
-            rows.push_back({Kind::Choice, std::wstring{Tr(T::MouseSensitivity)}, {},
-                            std::to_wstring(stick.mouse_sensitivity) + L"%"});
+            const auto choice = [&](T title, std::wstring value) {
+                rows.push_back({Kind::Choice, std::wstring{Tr(title)}, {}, std::move(value)});
+            };
+            switch (view.controller_section) {
+            case 0: {
+                // The sections' entries, each with what it holds now.
+                std::wstring right = percent(stick.stick_sensitivity);
+                if (stick.invert_x) right += L" · " + std::wstring{Tr(T::InvertedXShort)};
+                if (stick.invert_y) right += L" · " + std::wstring{Tr(T::InvertedYShort)};
+                rows.push_back({Kind::Open, std::wstring{Tr(T::RightStickPage)}, {}, std::move(right)});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::MousePage)},
+                                mouse ? std::wstring{} : std::wstring{Tr(T::MouseNotConnected)},
+                                std::wstring{Tr(MouseUseName(mouse_use))}});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::RumbleRow)}, {},
+                                options.rumble.on ? percent(options.rumble.strength) : std::wstring{Tr(T::No)}});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::GyroPage)}, std::wstring{Tr(T::GyroTurnOnInGame)},
+                                GyroSourceName(options.motion_source)});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::DsuPage)}, {}, DsuSummaryText(DsuClient::Status())});
+                break;
+            }
+            case SectionDsu: {
+                // Search and Add, then each server with its pads under it (controller_sections.h).
+                const DsuStatus dsu = DsuClient::Status();
+                rows.push_back({Kind::Open, std::wstring{Tr(T::DsuSearchRow)}, DsuSearchHint(dsu), DsuSearchValue(dsu)});
+                rows.push_back({Kind::Open, std::wstring{Tr(T::DsuAddRow)}, std::wstring{Tr(T::DsuAddHint)}});
+                for (const DsuRowRef& ref : DsuRows(dsu)) {
+                    const DsuServerStatus& server = dsu.servers[ref.server];
+                    if (!ref.pad) {
+                        SettingsRow row{Kind::Value, server.address, DsuServerHint(server), DsuServerStateText(server)};
+                        row.warning = server.state == DsuServerState::Lost;
+                        rows.push_back(std::move(row));
+                        continue;
+                    }
+                    const DsuPadStatus& pad = server.pads[*ref.pad];
+                    rows.push_back({Kind::Choice, L"    " + DsuPadName(pad), DsuPadHint(pad), DsuAssignText(pad)});
+                }
+                break;
+            }
+            case SectionRightStick:
+                toggle(T::RightStickInvertX, stick.invert_x);
+                toggle(T::RightStickInvertY, stick.invert_y);
+                choice(T::RightStickSensitivity, percent(stick.stick_sensitivity));
+                break;
+            case SectionMouse: {
+                SettingsRow use{Kind::Segments, std::wstring{Tr(T::MouseUseTitle)},
+                                std::wstring{!mouse ? Tr(T::MouseNotConnected) :
+                                             mouse_use == MouseUse::Gyro ? Tr(T::MouseUseGyroHint) : std::wstring_view{}}};
+                use.segments = {std::wstring{Tr(T::MouseUseOff)}, std::wstring{Tr(T::GyroStickRight)},
+                                std::wstring{Tr(T::GyroPage)}};
+                use.on_segment = static_cast<std::size_t>(mouse_use);
+                rows.push_back(std::move(use));
+                choice(T::MouseSensitivity, percent(stick.mouse_sensitivity));
+                break;
+            }
+            case SectionRumble:
+                toggle(T::RumbleRow, options.rumble.on);
+                rows.back().hint = std::wstring{Tr(T::RumbleHint)};
+                choice(T::RumbleStrengthRow, percent(options.rumble.strength));
+                break;
+            default: {
+                const bool mouse_gyro = options.motion_source == MotionSource::Mouse;
+                const bool phone_gyro = options.motion_source == MotionSource::Phone;
+                SettingsRow source{Kind::Segments, std::wstring{Tr(T::GyroStickRow)},
+                                   std::wstring{Tr(phone_gyro  ? T::GyroSourcePhoneHint :
+                                                   !mouse_gyro ? T::GyroStickHint :
+                                                   mouse ? T::GyroSourceMouseHint : T::MouseNotConnected)}};
+                source.segments = {std::wstring{Tr(T::GyroStickRight)}, std::wstring{Tr(T::GyroStickLeft)},
+                                   std::wstring{Tr(T::MousePage)}, std::wstring{Tr(T::GyroPhone)}};
+                source.on_segment = static_cast<std::size_t>(options.motion_source);
+                rows.push_back(std::move(source));
+                if (phone_gyro) {
+                    // Which DSU pad moves it, live.
+                    const DsuStatus dsu = DsuClient::Status();
+                    rows.push_back({Kind::Choice, std::wstring{Tr(T::GyroDsuPadRow)}, GyroDsuPadHint(dsu),
+                                    GyroDsuPadText(dsu)});
+                    break;
+                }
+                rows.push_back({Kind::Choice, std::wstring{Tr(T::GyroShakeRow)}, std::wstring{Tr(T::GyroShakeHint)},
+                                ShakeButtonName(options.motion_shake, options.motion_source)});
+                if (mouse_gyro) choice(T::MouseSensitivity, percent(stick.mouse_sensitivity));
+                break;
+            }
+            }
         } else {
             const auto& status = view.configuration.status;
             rows.push_back({Kind::Open, std::wstring{Tr(T::AddGamesFolder)}});
@@ -1615,6 +1835,768 @@ private:
         ControlPrompt(Navigation::Play, Tr(T::Select), 80, 676);
         ControlPrompt(Navigation::Back, Tr(T::Back), 400, 676);
     }
+    /// The Online tab, in two columns. At the left, what concerns this console: the connection
+    /// (its state, the room's people and the nickname they see) over a card with two modes (Y, or a
+    /// press on its switch): the direct join (address, port, password and the join/leave button) or
+    /// the hosted room (name, players and port, password and the create/close button). At the
+    /// right, the public rooms to pick from, or how friends reach the hosted room.
+    static constexpr float OnlineLeftX = LibraryLayout::Margin, OnlineLeftWidth = 500;
+    static constexpr float OnlineRightX = OnlineLeftX + OnlineLeftWidth + 28;
+    static constexpr float OnlineRightWidth = 1280 - LibraryLayout::Margin - OnlineRightX;
+    static constexpr float OnlineTop = 104, OnlineBottom = 644;
+    static constexpr float OnlineListTop = 168, OnlineRoomStride = 66, OnlineRoomHeight = 60;
+    static constexpr std::size_t OnlineVisibleRooms = 7;
+    void DrawOnline(const LibraryView& view, Tween::Clock::time_point now) {
+        (void)now;
+        const auto& page = view.online;
+        if (page.nextendo) {
+            DrawNextendo(view);
+            return;
+        }
+        const auto& status = page.status;
+        const bool in_rooms = OnlineInRooms(page);
+        const auto user = view.system.settings.user_name.empty() ? std::wstring_view{DefaultUserName}
+                                                                  : std::wstring_view{view.system.settings.user_name};
+        // A row of the left column, and the card's main button (OnlineField, OnlineButton).
+        const auto field = [&](std::size_t row, UiIcon icon, T label, const std::wstring& value, bool placeholder,
+                               float x, float y, float w) {
+            const bool focused = page.host ? page.host_selected == row : !in_rooms && page.selected == row;
+            OnlineField(focused, icon, Tr(label), value, placeholder, x, y, w,
+                        page.host ? LibraryHit::OnlineHostRow : LibraryHit::OnlineRow, row);
+        };
+        const auto button = [&](bool focused, T label, float bx, float by, float bw, LibraryHit hit, std::size_t row) {
+            OnlineButton(focused, Tr(label), bx, by, bw, hit, row);
+        };
+        const bool hosting = OnlineHosting(status);
+        const float lx = OnlineLeftX, lw = OnlineLeftWidth;
+        // The connection.
+        {
+            const float y = OnlineTop, h = 212;
+            Round(lx, y, lw, h, 18, Palette::Surface, 0.86f);
+            Outline(lx + 0.5f, y + 0.5f, lw - 1, h - 1, 18, 0xffffff, 0.06f);
+            DrawNetworkSwitch(page, lx + 16, y + 14);
+            // The state as a lit dot and a word, top right: white inside a room, amber when the
+            // last attempt failed, grey otherwise.
+            const bool joined = status.phase == Online::Phase::Joined;
+            const bool failed = status.phase == Online::Phase::Idle && status.failure != Online::Failure::None;
+            const bool busy = status.phase == Online::Phase::Joining || status.phase == Online::Phase::Leaving;
+            const unsigned state_color = joined ? Palette::Text : failed ? Palette::Warning : Palette::TextSecondary;
+            const std::wstring state{Tr(joined ? (hosting ? T::OnlineHosting : T::OnlineConnected) : busy ? (status.phase == Online::Phase::Joining
+                                                                                  ? T::OnlineConnecting : T::OnlineLeaving)
+                                                                    : T::OnlineNotConnected)};
+            const float state_w = MeasureType(state, TypeRole::Label) + 2;
+            const float state_x = lx + lw - 24 - state_w;
+            Type(state, TypeRole::Label, state_x, y + 22, state_w, state_color);
+            Round(state_x - 16, y + 26, 8, 8, 4, state_color, joined || failed ? 1.0f : 0.6f);
+            // The headline: where the console is, or is going.
+            std::wstring headline;
+            if (joined || status.phase == Online::Phase::Leaving)
+                headline = OnlineWiden(status.room_name.empty() ? status.address : status.room_name);
+            else if (status.phase == Online::Phase::Joining && hosting)
+                headline = OnlineWiden(OnlineRoomName(page, user));
+            else if (status.phase == Online::Phase::Joining)
+                headline = OnlineWiden(status.address) + L":" + std::to_wstring(status.port);
+            else
+                headline = std::wstring{Tr(T::OnlineNotConnected)};
+            Type(headline, TypeRole::HeadlineMedium, lx + 24, y + 46, lw - 48, Palette::Text);
+            // Under it, who is there; or why the last attempt failed; or what this tab is for.
+            if (joined) {
+                std::wstring people = I18n::Format(T::OnlinePlayers, {std::to_wstring(status.members.size()),
+                                                                      status.slots ? std::to_wstring(status.slots)
+                                                                                   : std::wstring{L"—"}});
+                std::wstring names;
+                for (const auto& member : status.members) {
+                    if (!names.empty()) names += L", ";
+                    names += OnlineWiden(member.nickname);
+                }
+                if (!names.empty()) people += L"  ·  " + names;
+                Type(people, TypeRole::Body, lx + 24, y + 88, lw - 48, Palette::TextHint, 1, TextAlign::Leading, 2);
+            } else if (failed) {
+                Type(Tr(OnlineFailureText(status.failure)), TypeRole::Body, lx + 24, y + 88, lw - 48, Palette::Warning,
+                     1, TextAlign::Leading, 2);
+            } else if (page.nx.preferences.use_nextendo) {
+                // Nextendo is the network in use: say why joining and hosting are refused.
+                Type(Tr(T::NxRoomsPaused), TypeRole::Body, lx + 24, y + 88, lw - 48, Palette::Warning, 1,
+                     TextAlign::Leading, 2);
+            } else {
+                Type(Tr(T::OnlineSubtitle), TypeRole::Body, lx + 24, y + 88, lw - 48, Palette::TextSecondary, 1,
+                     TextAlign::Leading, 2);
+            }
+            const bool own = !page.fields.nickname.empty();
+            field(page.host ? OnlinePage::HostNickname : OnlinePage::Nickname, UiIcon::User, T::OnlineNickname,
+                  OnlineWiden(OnlineNickname(page, user)), !own, lx + 12, y + h - 64, lw - 24);
+        }
+        // The second card: its caption, and at its right the switch between joining and hosting.
+        const float card_y = OnlineTop + 212 + 16;
+        {
+            const float y = card_y, h = OnlineBottom - y;
+            Round(lx, y, lw, h, 18, Palette::Surface, 0.86f);
+            Outline(lx + 0.5f, y + 0.5f, lw - 1, h - 1, 18, 0xffffff, 0.06f);
+            Type(Upper(Tr(page.host ? T::OnlineHostCaption : T::OnlineDirect)), TypeRole::Caps, lx + 24, y + 22, 260,
+                 Palette::TextSecondary);
+            const auto join_label = Tr(T::OnlineModeJoin), host_label = Tr(T::OnlineModeHost);
+            const float join_w = MeasureType(join_label, TypeRole::Label) + 24;
+            const float host_w = MeasureType(host_label, TypeRole::Label) + 24;
+            const float sh = 30, sy = y + 14, sx = lx + lw - 16 - join_w - host_w - 8;
+            Round(sx, sy, join_w + host_w + 8, sh, sh / 2, Palette::Canvas, 0.7f);
+            const auto segment = [&](std::wstring_view label, float x, float w, bool active, std::size_t index) {
+                if (active) Round(x, sy + 3, w, sh - 6, (sh - 6) / 2, 0xffffff, 0.16f);
+                Type(std::wstring{label}, TypeRole::Label, x, sy + 6, w, active ? Palette::Text : Palette::TextSecondary,
+                     1, TextAlign::Center);
+                AddHit(x, sy, w, sh, LibraryHit::OnlineMode, index);
+            };
+            segment(join_label, sx + 4, join_w, !page.host, 0);
+            segment(host_label, sx + 4 + join_w, host_w, page.host, 1);
+        }
+        if (page.host) {
+            // The hosted room: its name, the players and the port side by side, the password.
+            const float y = card_y;
+            const auto& fields = page.fields;
+            field(OnlinePage::HostName, UiIcon::Game, T::OnlineRoomName, OnlineWiden(OnlineRoomName(page, user)),
+                  fields.room_name.empty(), lx + 12, y + 50, lw - 24);
+            const float half = (lw - 24 - 8) / 2;
+            field(OnlinePage::HostSlots, UiIcon::User, T::OnlineSlots, std::to_wstring(fields.slots), false, lx + 12,
+                  y + 108, half);
+            field(OnlinePage::HostPort, UiIcon::Settings, T::OnlinePort, std::to_wstring(fields.host_port), false,
+                  lx + 12 + half + 8, y + 108, half);
+            const bool no_password = page.host_password.empty();
+            field(OnlinePage::HostPassword, UiIcon::Key, T::OnlinePassword,
+                  no_password ? std::wstring{Tr(T::OnlinePasswordNone)} : std::wstring(page.host_password.size(), L'•'),
+                  no_password, lx + 12, y + 166, lw - 24);
+            button(page.host_selected == OnlinePage::HostCreate, hosting ? T::OnlineClose : T::OnlineCreate, lx + 12,
+                   y + 232, lw - 24, LibraryHit::OnlineHostRow, OnlinePage::HostCreate);
+            DrawOnlineShare(view, user);
+            return;
+        }
+        // The direct join.
+        {
+            const float y = card_y;
+            const auto& fields = page.fields;
+            const bool no_address = fields.address.empty();
+            field(OnlinePage::Address, UiIcon::Globe, T::OnlineAddress,
+                  no_address ? std::wstring{Tr(T::OnlineAddressNone)} : fields.address, no_address, lx + 12, y + 50, lw - 24);
+            // The port and the password side by side would ask for left and right; they stack.
+            field(OnlinePage::Port, UiIcon::Settings, T::OnlinePort, std::to_wstring(fields.port), false, lx + 12,
+                  y + 108, lw - 24);
+            const bool no_password = page.password.empty();
+            field(OnlinePage::Password, UiIcon::Key, T::OnlinePassword,
+                  no_password ? std::wstring{Tr(T::OnlinePasswordNone)} : std::wstring(page.password.size(), L'•'),
+                  no_password, lx + 12, y + 166, lw - 24);
+            const bool leave = status.phase == Online::Phase::Joined || status.phase == Online::Phase::Joining;
+            button(!in_rooms && page.selected == OnlinePage::Connect, leave ? T::OnlineLeave : T::OnlineJoin, lx + 12,
+                   y + 232, lw - 24, LibraryHit::OnlineRow, OnlinePage::Connect);
+        }
+        if (OnlineChatShows(page)) {
+            DrawOnlineChat(view);
+            return;
+        }
+        // The public rooms.
+        const float rx = OnlineRightX, rw = OnlineRightWidth;
+        const auto& lobby = page.lobby;
+        Type(Tr(T::OnlinePublicRooms), TypeRole::HeadlineMedium, rx, OnlineTop - 2, rw - 260, Palette::Text);
+        std::wstring count;
+        if (lobby.state == Online::LobbyState::Loading) count = Tr(T::OnlineLoading);
+        else if (lobby.state == Online::LobbyState::Failed) count = Tr(T::OnlineListFailed);
+        else if (lobby.state == Online::LobbyState::Ready) count = I18n::Format(T::OnlineRoomCount, {std::to_wstring(lobby.rooms.size())});
+        if (lobby.state != Online::LobbyState::Loading && lobby.other_versions)
+            count += (count.empty() ? L"" : L"  ·  ") +
+                     I18n::Format(T::OnlineOtherVersions, {std::to_wstring(lobby.other_versions)});
+        Type(count, TypeRole::Label, rx, OnlineTop + 36, rw - 260,
+             lobby.state == Online::LobbyState::Failed ? Palette::Warning : Palette::TextSecondary);
+        {
+            // The refresh button, with the button that presses it.
+            const auto label = Tr(T::OnlineRefresh);
+            const auto key = PromptKey(Navigation::Rescan);
+            const float bw = PillWidth(label, key.letters), bh = 40;
+            const float bx = rx + rw - bw, by = OnlineTop + 2;
+            PillButton(label, key.letters, key.color, bx, by, false, bh);
+            AddHit(bx, by, bw, bh, LibraryHit::OnlineRefresh);
+        }
+        const float top = OnlineListTop, card_h = OnlineBottom - top;
+        Round(rx, top, rw, card_h, 18, Palette::Surface, 0.86f);
+        Outline(rx + 0.5f, top + 0.5f, rw - 1, card_h - 1, 18, 0xffffff, 0.06f);
+        if (lobby.rooms.empty()) {
+            // Nothing to list: one centered message, amber when the download failed.
+            const bool loading = lobby.state == Online::LobbyState::Loading || lobby.state == Online::LobbyState::Empty;
+            const bool failed = lobby.state == Online::LobbyState::Failed;
+            const float middle = top + card_h / 2;
+            Icon(UiIcon::Globe, rx + rw / 2 - 20, middle - 72, failed ? Palette::Warning : Palette::TextSecondary, 40);
+            Type(Tr(loading ? T::OnlineLoading : failed ? T::OnlineListFailed : T::OnlineNoRooms), TypeRole::BodyLarge,
+                 rx + 40, middle - 16, rw - 80, failed ? Palette::Warning : Palette::Text, 1, TextAlign::Center);
+            if (failed)
+                Type(Tr(T::OnlineRetry), TypeRole::Body, rx + 40, middle + 16, rw - 80, Palette::TextSecondary, 1,
+                     TextAlign::Center, 2);
+            return;
+        }
+        const std::size_t rooms = lobby.rooms.size();
+        const std::size_t visible = std::min(rooms, OnlineVisibleRooms);
+        // The list scrolls only when the focus would leave it.
+        const std::size_t focus = in_rooms ? page.selected - OnlinePage::FixedRows : page.last_room;
+        if (focus < online_first) online_first = focus;
+        if (focus >= online_first + visible) online_first = focus - visible + 1;
+        online_first = std::min(online_first, rooms - visible);
+        for (std::size_t i = online_first; i < online_first + visible; ++i) {
+            const auto& room = lobby.rooms[i];
+            const float x = rx + 12, y = top + 12 + static_cast<float>(i - online_first) * OnlineRoomStride;
+            const float w = rw - 24, h = OnlineRoomHeight;
+            const bool focused = in_rooms && i == focus;
+            const bool here = OnlineIsCurrentRoom(status, room);
+            const bool full = room.max_players && room.players >= room.max_players;
+            if (focused) {
+                FocusGlow(x, y, w, h, 12, 1);
+                Round(x, y, w, h, 12, 0x333537);
+            } else {
+                Round(x, y, w, h, 12, Palette::Canvas, here ? 0.85f : 0.55f);
+            }
+            if (here) Round(x, y + 14, 3, h - 28, 1.5f, Palette::Accent);
+            const float alpha = in_rooms || here ? 1.0f : 0.8f;
+            // The right side first: how full the room is, or that the console is in it.
+            float right = x + w - 16;
+            const std::wstring players = std::to_wstring(room.players) + L"/" + std::to_wstring(room.max_players);
+            const std::wstring badge = here ? std::wstring{Tr(T::OnlineHere)}
+                                     : full ? std::wstring{Tr(T::OnlineFull)} + L"  " + players
+                                            : players;
+            const float chip = MeasureType(badge, TypeRole::Label) + 24;
+            right -= chip;
+            Chip(badge, right, y + (h - 26) / 2, here ? Palette::Text : full ? Palette::Warning : Palette::TextHint, alpha);
+            Icon(UiIcon::User, right - 26, y + (h - 18) / 2, Palette::TextSecondary, 18);
+            right -= 40;
+            // The ping to the room's host, coloured by how well it plays; a dash when it ignores pings.
+            if (const auto ping = Online::PingLabel(room); !ping.empty()) {
+                const unsigned tone = !room.ping_ms ? Palette::TextSecondary
+                                    : Online::PingToneFor(*room.ping_ms) == Online::PingTone::Good ? PingGood
+                                    : Online::PingToneFor(*room.ping_ms) == Online::PingTone::Fair ? Palette::Warning
+                                                                                                    : PingPoor;
+                const float pw = MeasureType(ping, TypeRole::Label) + 4;
+                right -= pw;
+                Type(ping, TypeRole::Label, right, y + (h - 16) / 2, pw, tone, alpha);
+                right -= 14;
+            }
+            Icon(room.password ? UiIcon::Key : UiIcon::Game, x + 16, y + (h - 22) / 2,
+                 focused ? Palette::Text : Palette::TextSecondary, 22);
+            const float text_x = x + 54, text_w = right - text_x - 8;
+            std::wstring name = OnlineWiden(room.name);
+            Type(name, TypeRole::LabelLarge, text_x, y + 10, text_w, Palette::Text, alpha);
+            std::wstring detail = OnlineWiden(room.game.empty() ? room.description : room.game);
+            if (!room.owner.empty()) detail += (detail.empty() ? L"" : L"  ·  ") + OnlineWiden(room.owner);
+            if (room.password) detail = std::wstring{Tr(T::OnlineRoomLocked)} + (detail.empty() ? L"" : L"  ·  ") + detail;
+            Type(detail, TypeRole::Label, text_x, y + 33, text_w, focused ? Palette::TextHint : Palette::TextSecondary,
+                 alpha);
+            AddHit(x, y, w, h, LibraryHit::OnlineRow, OnlinePage::FixedRows + i);
+        }
+        ScrollIndicator(rx + rw + 8, top + 12, card_h - 24, online_first, visible, rooms);
+    }
+    /// The first card's switch between the two networks the tab shows. The view follows the
+    /// switch; a green dot marks the network play actually uses (the Nextendo view's first row).
+    void DrawNetworkSwitch(const OnlinePage& page, float x, float y) {
+        constexpr float sh = 30, dot = 7, dot_gap = 8;
+        const bool live_nextendo = page.nx.preferences.use_nextendo;
+        const std::array<std::wstring_view, 2> labels{Tr(T::NetRooms), Tr(T::NetNextendo)};
+        std::array<float, 2> widths{};
+        for (std::size_t i = 0; i < labels.size(); ++i)
+            widths[i] = MeasureType(labels[i], TypeRole::Label) + 28 + dot + dot_gap;
+        Round(x, y, widths[0] + widths[1] + 8, sh, sh / 2, Palette::Canvas, 0.7f);
+        float sx = x + 4;
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            const bool shown = page.nextendo == (i == 1);
+            const bool live = live_nextendo == (i == 1);
+            if (shown) Round(sx, y + 3, widths[i], sh - 6, (sh - 6) / 2, 0xffffff, 0.16f);
+            const float text_w = widths[i] - 28 - dot - dot_gap;
+            const float dot_x = sx + 14;
+            Round(dot_x, y + (sh - dot) / 2, dot, dot, dot / 2, live ? NextendoLive : Palette::TextSecondary,
+                  live ? 1.0f : 0.35f);
+            Type(std::wstring{labels[i]}, TypeRole::Label, dot_x + dot + dot_gap, y + 6, text_w + 2,
+                 shown ? Palette::Text : Palette::TextSecondary);
+            AddHit(sx, y, widths[i], sh, LibraryHit::OnlineNetwork, i);
+            sx += widths[i];
+        }
+    }
+    static constexpr unsigned NextendoLive = 0x5ad08a;
+    static constexpr unsigned PingGood = 0x5ad08a, PingPoor = 0xe8746b;
+    /// The Nextendo account card: the profile, its chips, then the button (52) under them.
+    static constexpr float NextendoAccountHeight = 220;
+    /// A row of the Online tab's left column: its icon, a small label over the value, and at the
+    /// right the chevron that says A edits it, or the switch it flips.
+    void OnlineField(bool focused, UiIcon icon, std::wstring_view label, const std::wstring& value, bool placeholder,
+                     float x, float y, float w, LibraryHit hit, std::size_t row, std::optional<bool> toggle = {}) {
+        constexpr float h = 52;
+        if (focused) {
+            FocusGlow(x, y, w, h, 12, 1);
+            Round(x, y, w, h, 12, 0x333537);
+        } else {
+            Round(x, y, w, h, 12, Palette::Canvas, 0.55f);
+        }
+        Icon(icon, x + 16, y + 15, focused ? Palette::Text : Palette::TextSecondary, 22);
+        const float text_w = w - (toggle ? 140.0f : 100.0f);
+        Type(label, TypeRole::Label, x + 54, y + 8, text_w, Palette::TextSecondary);
+        Type(value, TypeRole::LabelLarge, x + 54, y + 25, text_w, placeholder ? Palette::TextSecondary : Palette::Text,
+             placeholder ? 0.8f : 1.0f);
+        if (toggle) Switch(x + w - 52 - 14, y + (h - 28) / 2, *toggle, focused);
+        else Chevron(x + w - 22, y + h / 2, focused ? Palette::Text : Palette::TextSecondary);
+        AddHit(x, y, w, h, hit, row);
+    }
+    /// A card's main button: white when focused, as the primary action of the column.
+    void OnlineButton(bool focused, std::wstring_view label, float bx, float by, float bw, LibraryHit hit,
+                      std::size_t row) {
+        constexpr float bh = 52;
+        if (focused) {
+            FocusGlow(bx, by, bw, bh, bh / 2, 1);
+            Round(bx, by, bw, bh, bh / 2, Palette::Accent);
+        } else {
+            Round(bx, by, bw, bh, bh / 2, 0xffffff, 0.10f);
+            Outline(bx + 0.5f, by + 0.5f, bw - 1, bh - 1, bh / 2 - 0.5f, 0xffffff, 0.08f);
+        }
+        Type(label, TypeRole::BodyLarge, bx, by + 13, bw, focused ? Palette::OnAccent : Palette::Text, 1,
+             TextAlign::Center);
+        AddHit(bx, by, bw, bh, hit, row);
+    }
+    /// The Online tab's Nextendo view, laid out as the rooms view. At the left the account (the
+    /// welcome and the sign-in button, or the profile with its state) over the card that sets up
+    /// play; at the right the games Nextendo serves, crossed with this library.
+    void DrawNextendo(const LibraryView& view) {
+        using Network::Nextendo::Phase;
+        const auto& online = view.online;
+        const auto& page = online.nx;
+        const auto& session = page.view;
+        const auto& prefs = page.preferences;
+        const float lx = OnlineLeftX, lw = OnlineLeftWidth;
+        const bool signed_in = NextendoSignedIn(page);
+        const auto focused_row = [&](std::size_t row) { return !page.in_games && page.selected == row; };
+        // The account.
+        {
+            const float y = OnlineTop, h = NextendoAccountHeight;
+            Round(lx, y, lw, h, 18, Palette::Surface, 0.86f);
+            Outline(lx + 0.5f, y + 0.5f, lw - 1, h - 1, 18, 0xffffff, 0.06f);
+            DrawNetworkSwitch(online, lx + 16, y + 14);
+            // The state, top right: green once the game pass is in hand, amber on a problem.
+            const bool problem = session.problem != Network::Nextendo::Problem::None;
+            T state_text = T::NxSignedOut;
+            unsigned state_color = Palette::TextSecondary;
+            switch (session.phase) {
+            case Phase::SignedOut: break;
+            case Phase::SigningIn: state_text = T::NxSigningIn; state_color = Palette::Text; break;
+            case Phase::Connecting: state_text = T::NxConnecting; state_color = Palette::Text; break;
+            case Phase::Ready: state_text = T::NxReady; state_color = NextendoLive; break;
+            }
+            if (problem && session.phase != Phase::Ready) state_color = Palette::Warning;
+            const std::wstring state{Tr(state_text)};
+            const float state_w = MeasureType(state, TypeRole::Label) + 2;
+            const float state_x = lx + lw - 24 - state_w;
+            Type(state, TypeRole::Label, state_x, y + 22, state_w, state_color);
+            Round(state_x - 16, y + 26, 8, 8, 4, state_color, session.phase == Phase::SignedOut ? 0.6f : 1.0f);
+            const float body_x = lx + 24, body_w = lw - 48;
+            if (signed_in) {
+                // The profile: an avatar with the initial, the name, the handle and friend code.
+                const std::wstring display = OnlineWiden(!session.display_name.empty() ? session.display_name
+                                                                                      : session.username);
+                constexpr float avatar = 56;
+                const float ay = y + 52;
+                auto* picture = AvatarBitmap(page.avatar);
+                if (picture) RoundPicture(picture, body_x, ay, avatar);
+                else Round(body_x, ay, avatar, avatar, avatar / 2, 0xffffff, 0.12f);
+                Outline(body_x + 0.5f, ay + 0.5f, avatar - 1, avatar - 1, avatar / 2 - 0.5f,
+                        session.phase == Phase::Ready ? NextendoLive : 0xffffff,
+                        session.phase == Phase::Ready ? 0.9f : 0.2f, 2);
+                if (picture) {
+                    // The picture says who it is.
+                } else if (display.empty()) {
+                    Icon(UiIcon::User, body_x + 16, ay + 16, Palette::Text, 24);
+                } else {
+                    Type(display.substr(0, 1), TypeRole::HeadlineSmall, body_x, ay + 13, avatar, Palette::Text, 1,
+                         TextAlign::Center);
+                }
+                const float tx = body_x + avatar + 16, tw = body_w - avatar - 16;
+                Type(display.empty() ? std::wstring{Tr(T::NxConnecting)} : display, TypeRole::HeadlineSmall, tx,
+                     ay + 2, tw, Palette::Text);
+                std::wstring handle = session.username.empty() ? std::wstring{} : L"@" + OnlineWiden(session.username);
+                if (!session.friend_code.empty())
+                    handle += (handle.empty() ? L"" : L"  ·  ") +
+                              I18n::Format(T::NxFriendCode, {OnlineWiden(session.friend_code)});
+                Type(handle.empty() ? std::wstring{Tr(T::NxConnectingBody)} : handle, TypeRole::Label, tx, ay + 34, tw,
+                     Palette::TextSecondary);
+                // Under it the problem, or what the account may do, clear of the button.
+                const float cy = y + 118;
+                if (problem) {
+                    Type(I18n::Format(NextendoProblemText(session.problem), {std::to_wstring(session.retry_after)}),
+                         TypeRole::Body, body_x, cy, body_w, Palette::Warning, 1, TextAlign::Leading, 1);
+                } else if (!session.username.empty()) {
+                    float cx = body_x;
+                    cx += Chip(Tr(session.email_verified ? T::NxEmailVerified : T::NxEmailUnverified), cx, cy,
+                               session.email_verified ? Palette::TextHint : Palette::Warning) + 8;
+                    if (session.status_known) {
+                        const bool allowed = session.online_allowed;
+                        Chip(Tr(allowed ? T::NxOnlineAllowed : NextendoBlockText(session.block)), cx, cy,
+                             allowed ? NextendoLive : Palette::Warning);
+                    }
+                }
+            } else {
+                const bool waiting = session.phase == Phase::SigningIn;
+                Type(Tr(waiting ? T::NxWaitingTitle : T::NxWelcomeTitle), TypeRole::HeadlineMedium, body_x, y + 46,
+                     body_w, Palette::Text);
+                const auto& portal = view.configuration.network;
+                if (problem && !waiting) {
+                    Type(Tr(NextendoProblemText(session.problem)), TypeRole::Body, body_x, y + 88, body_w,
+                         Palette::Warning, 1, TextAlign::Leading, 2);
+                } else if (waiting && !portal.running) {
+                    Type(Tr(T::NxPhoneNoPortal), TypeRole::Body, body_x, y + 88, body_w, Palette::Warning, 1,
+                         TextAlign::Leading, 2);
+                } else {
+                    Type(Tr(waiting ? T::NxWaitingBody : T::NxWelcomeBody), TypeRole::Body, body_x, y + 88, body_w,
+                         Palette::TextSecondary, 1, TextAlign::Leading, 2);
+                }
+            }
+            if (session.phase != Phase::SigningIn) {
+                OnlineButton(focused_row(NextendoPage::Account), Tr(signed_in ? T::NxSignOut : T::NxSignIn), lx + 12,
+                             y + h - 64, lw - 24, LibraryHit::NextendoRow, NextendoPage::Account);
+            }
+        }
+        // Play: the switch that chooses Nextendo, the servers' addresses, the certificate check.
+        {
+            const float y = OnlineTop + NextendoAccountHeight + 16, h = OnlineBottom - y;
+            Round(lx, y, lw, h, 18, Palette::Surface, 0.86f);
+            Outline(lx + 0.5f, y + 0.5f, lw - 1, h - 1, 18, 0xffffff, 0.06f);
+            Type(Upper(Tr(T::NxPlayCaption)), TypeRole::Caps, lx + 24, y + 22, lw - 48, Palette::TextSecondary);
+            const float x = lx + 12, w = lw - 24;
+            OnlineField(focused_row(NextendoPage::UseNextendo), UiIcon::Globe, Tr(T::NxUse),
+                        std::wstring{Tr(prefs.use_nextendo ? T::NxUseOn : T::NxUseOff)}, false, x, y + 50, w,
+                        LibraryHit::NextendoRow, NextendoPage::UseNextendo, prefs.use_nextendo);
+            // The addresses as dots until Y shows them (a stream or a screenshot must not leak a
+            // private server), with whether they are the project's own.
+            const auto address = [&](const std::string& value, std::size_t row) {
+                const T kind = value == DefaultAddress(row) ? T::NxAddressDefault : T::NxAddressCustom;
+                return ShownAddress(value, page.show_addresses) + L"  \u00b7  " + std::wstring{Tr(kind)};
+            };
+            const bool no_server = prefs.server_ip.empty();
+            OnlineField(focused_row(NextendoPage::ServerIp), UiIcon::Settings, Tr(T::NxServer),
+                        no_server ? std::wstring{Tr(T::NxAddressPending)} : address(prefs.server_ip, NextendoPage::ServerIp),
+                        no_server, x, y + 108, w, LibraryHit::NextendoRow, NextendoPage::ServerIp);
+            const bool no_nat = prefs.nat_ip.empty();
+            OnlineField(focused_row(NextendoPage::NatIp), UiIcon::Settings, Tr(T::NxNat),
+                        no_nat ? std::wstring{Tr(T::NxNatSame)} : address(prefs.nat_ip, NextendoPage::NatIp), no_nat,
+                        x, y + 166, w, LibraryHit::NextendoRow, NextendoPage::NatIp);
+            OnlineField(focused_row(NextendoPage::TlsMode), UiIcon::Key, Tr(T::NxTls),
+                        std::wstring{Tr(TlsModeText(prefs.tls_mode))}, false, x, y + 224, w, LibraryHit::NextendoRow,
+                        NextendoPage::TlsMode);
+        }
+        DrawNextendoGames(view);
+    }
+    /// The Nextendo view's right column while a sign-in waits: the phone's way in. A QR code that
+    /// opens the portal already paired on its Nextendo tab, the steps, and the address and code
+    /// for a device without a camera.
+    void DrawNextendoPhone(const LibraryView& view) {
+        const auto& portal = view.configuration.network;
+        const float rx = OnlineRightX, rw = OnlineRightWidth;
+        Type(Tr(T::NxPhoneTitle), TypeRole::HeadlineMedium, rx, OnlineTop - 2, rw, Palette::Text);
+        Type(Tr(T::NxPhoneSubtitle), TypeRole::Label, rx, OnlineTop + 36, rw, Palette::TextSecondary);
+        const float top = OnlineListTop, card_h = OnlineBottom - top;
+        Round(rx, top, rw, card_h, 18, Palette::Surface, 0.86f);
+        Outline(rx + 0.5f, top + 0.5f, rw - 1, card_h - 1, 18, 0xffffff, 0.06f);
+        if (!portal.running) {
+            const float middle = top + card_h / 2;
+            Icon(UiIcon::Globe, rx + rw / 2 - 20, middle - 72, Palette::Warning, 40);
+            Type(Tr(T::NxPhoneNoPortal), TypeRole::BodyLarge, rx + 48, middle - 16, rw - 96, Palette::Warning, 1,
+                 TextAlign::Center, 3);
+            return;
+        }
+        // The code is made again only when the link changes (a new pairing code).
+        const std::string link = PortalPairingLink(portal, "nextendo");
+        if (link != nextendo_qr_link) {
+            nextendo_qr_link = link;
+            // Level H: the Jadyx logo over the centre still leaves it readable.
+            nextendo_qr = link.empty() ? std::nullopt : Ui::EncodeQr(link, Ui::QrLevel::H);
+        }
+        constexpr float side = 264;
+        const float qx = rx + 28, qy = top + 28;
+        if (nextendo_qr) {
+            const auto hole = Qr(*nextendo_qr, qx, qy, side, true);
+            if (!jadyx_logo_tried) {
+                jadyx_logo_tried = true;
+                jadyx_logo = LoadAssetBitmap(L"GrungeBoxLogo.png");
+            }
+            if (jadyx_logo && hole.right > hole.left) {
+                const float inset = (hole.right - hole.left) * 0.04f;
+                target->DrawBitmap(jadyx_logo.Get(),
+                                   D2D1::RectF(hole.left + inset, hole.top + inset, hole.right - inset,
+                                               hole.bottom - inset),
+                                   1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            }
+        } else {
+            // A browser holds the portal while an upload runs: no new code until it ends.
+            Round(qx, qy, side, side, 14, Palette::Canvas, 0.6f);
+            Icon(UiIcon::Globe, qx + side / 2 - 20, qy + side / 2 - 40, Palette::TextSecondary, 40);
+        }
+        // The steps beside the code.
+        const float sx = qx + side + 28, sw = rx + rw - 28 - sx;
+        float sy = qy + 2;
+        const std::array steps{T::NxPhoneStep1, T::NxPhoneStep2, T::NxPhoneStep3};
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            constexpr float dot = 28;
+            Round(sx, sy, dot, dot, dot / 2, 0xffffff, 0.12f);
+            Type(std::to_wstring(i + 1), TypeRole::Label, sx, sy + 5, dot, Palette::Text, 1, TextAlign::Center);
+            const float used = Type(Tr(steps[i]), TypeRole::Body, sx + dot + 12, sy + 3, sw - dot - 12,
+                                    Palette::TextSecondary, 1, TextAlign::Leading, 4);
+            sy += std::max(dot, used + 3) + 20;
+        }
+        // Without a camera: the address and the code, or who holds the portal.
+        const float my = qy + side + 24, mw = rw - 56;
+        Type(Tr(T::NxPhoneManual), TypeRole::Label, qx, my, mw, Palette::TextSecondary);
+        Type(winrt::to_hstring(portal.url).c_str(), TypeRole::HeadlineSmall, qx, my + 24, mw, Palette::Text);
+        const bool has_code = !portal.code_expired && !portal.code.empty();
+        const std::wstring code =
+            has_code ? I18n::Format(T::NxPhoneCode, {std::wstring{winrt::to_hstring(portal.code)}})
+                     : std::wstring{Tr(portal.paired ? T::NxPhonePaired : T::NetworkCodeExpired)};
+        Type(code, TypeRole::BodyLarge, qx, my + 62, mw, has_code ? Palette::Text : Palette::TextSecondary);
+        if (has_code && portal.paired) {
+            Type(Tr(T::NxPhonePaired), TypeRole::Label, qx, my + 92, mw, Palette::TextSecondary);
+        }
+    }
+    /// The Nextendo view's right column: the catalog's games, installed and playable first.
+    void DrawNextendoGames(const LibraryView& view) {
+        using Network::Nextendo::CatalogState;
+        using Network::Nextendo::RowVerdict;
+        const auto& page = view.online.nx;
+        const auto& session = page.view;
+        if (session.phase == Network::Nextendo::Phase::SigningIn) {
+            DrawNextendoPhone(view);
+            return;
+        }
+        const float rx = OnlineRightX, rw = OnlineRightWidth;
+        Type(Tr(T::NxGamesTitle), TypeRole::HeadlineMedium, rx, OnlineTop - 2, rw - 260, Palette::Text);
+        std::wstring count;
+        const bool failed = session.catalog_state == CatalogState::Failed;
+        if (session.catalog_state == CatalogState::Loading) count = Tr(T::NxCatalogLoading);
+        else if (failed) count = Tr(T::NxCatalogFailed);
+        if (!page.games.empty()) {
+            const std::wstring listed = I18n::Format(T::NxCatalogCount, {std::to_wstring(session.catalog_revision),
+                                                                         std::to_wstring(page.games.size())});
+            count = count.empty() ? listed : listed + L"  ·  " + count;
+        }
+        Type(count, TypeRole::Label, rx, OnlineTop + 36, rw - 260, failed ? Palette::Warning : Palette::TextSecondary);
+        {
+            const auto label = Tr(T::NxCatalogRefresh);
+            const auto key = PromptKey(Navigation::Rescan);
+            const float bw = PillWidth(label, key.letters), bh = 40;
+            const float bx = rx + rw - bw, by = OnlineTop + 2;
+            PillButton(label, key.letters, key.color, bx, by, false, bh);
+            AddHit(bx, by, bw, bh, LibraryHit::OnlineRefresh);
+        }
+        const float top = OnlineListTop, card_h = OnlineBottom - top;
+        Round(rx, top, rw, card_h, 18, Palette::Surface, 0.86f);
+        Outline(rx + 0.5f, top + 0.5f, rw - 1, card_h - 1, 18, 0xffffff, page.in_games ? 0.5f : 0.06f);
+        const auto& games = page.games;
+        if (games.empty()) {
+            const float middle = top + card_h / 2;
+            Icon(UiIcon::Game, rx + rw / 2 - 20, middle - 72, failed ? Palette::Warning : Palette::TextSecondary, 40);
+            const T message = session.catalog_state == CatalogState::Loading ? T::NxCatalogLoading
+                              : failed                                       ? T::NxCatalogFailed
+                                                                             : T::NxCatalogEmpty;
+            Type(Tr(message), TypeRole::BodyLarge, rx + 48, middle - 16, rw - 96,
+                 failed ? Palette::Warning : Palette::Text, 1, TextAlign::Center, 3);
+            return;
+        }
+        const std::size_t visible = std::min(games.size(), OnlineVisibleRooms);
+        const std::size_t focus = std::min(page.game, games.size() - 1);
+        if (focus < nextendo_first) nextendo_first = focus;
+        if (focus >= nextendo_first + visible) nextendo_first = focus - visible + 1;
+        nextendo_first = std::min(nextendo_first, games.size() - visible);
+        for (std::size_t i = nextendo_first; i < nextendo_first + visible; ++i) {
+            const auto& game = games[i];
+            const float x = rx + 12, y = top + 12 + static_cast<float>(i - nextendo_first) * OnlineRoomStride;
+            const float w = rw - 24, h = OnlineRoomHeight;
+            const bool focused = page.in_games && i == focus;
+            const bool ready = game.verdict == RowVerdict::Ready;
+            if (focused) {
+                FocusGlow(x, y, w, h, 12, 1);
+                Round(x, y, w, h, 12, 0x333537);
+            } else {
+                Round(x, y, w, h, 12, Palette::Canvas, game.installed ? 0.85f : 0.55f);
+            }
+            if (ready) Round(x, y + 14, 3, h - 28, 1.5f, NextendoLive);
+            const float alpha = game.installed || focused ? 1.0f : 0.75f;
+            // The verdict, at the right.
+            unsigned color = Palette::TextHint;
+            if (ready) color = NextendoLive;
+            else if (game.verdict == RowVerdict::WrongVersion || game.verdict == RowVerdict::NeedsUpdate)
+                color = Palette::Warning;
+            const std::wstring verdict{Tr(NextendoVerdictText(game.verdict))};
+            const float chip = MeasureType(verdict, TypeRole::Label) + 24;
+            const float right = x + w - 16 - chip;
+            Chip(verdict, right, y + (h - 26) / 2, color, alpha);
+            // The library's cover when the game is here; the game glyph otherwise.
+            const auto entry = NextendoRowEntry(page, i, view.scan.entries);
+            float text_x = x + 54;
+            if (entry != NextendoPage::NoEntry) {
+                constexpr float cover = 44;
+                Cover(view.scan.entries[entry], x + 12, y + (h - cover) / 2, cover);
+                text_x = x + 12 + cover + 14;
+            } else {
+                Icon(UiIcon::Game, x + 16, y + (h - 22) / 2, focused ? Palette::Text : Palette::TextSecondary, 22);
+            }
+            const float text_w = right - text_x - 12;
+            Type(OnlineWiden(game.name), TypeRole::LabelLarge, text_x, y + 10, text_w, Palette::Text, alpha);
+            // Under the name: the version here and the one the catalog recommends.
+            std::wstring detail;
+            if (game.installed)
+                detail = I18n::Format(T::NxGameInstalled, {OnlineWiden(game.installed_version)});
+            if (!game.recommended_version.empty() &&
+                (!game.installed || game.recommended_version != game.installed_version))
+                detail += (detail.empty() ? L"" : L"  ·  ") +
+                          I18n::Format(T::NxGameRecommended, {OnlineWiden(game.recommended_version)});
+            if (detail.empty()) detail = OnlineWiden(Network::Nextendo::TitleIdText(game.title_id));
+            Type(detail, TypeRole::Label, text_x, y + 33, text_w, focused ? Palette::TextHint : Palette::TextSecondary,
+                 alpha);
+            AddHit(x, y, w, h, LibraryHit::NextendoGame, i);
+        }
+        ScrollIndicator(rx + rw + 8, top + 12, card_h - 24, nextendo_first, visible, games.size());
+    }
+    /// Host mode's right column: before the room opens, what hosting means; once open, the
+    /// addresses friends type (on the same network and over the internet) and who is in it.
+    /// In a room, Join mode's right column: the room's chat, its history or the quick phrases.
+    void DrawOnlineChat(const LibraryView& view) {
+        const auto& page = view.online;
+        const auto& status = page.status;
+        const float rx = OnlineRightX, rw = OnlineRightWidth;
+        Type(Tr(T::ChatTitle), TypeRole::HeadlineMedium, rx, OnlineTop - 2, rw, Palette::Text);
+        Type(I18n::Format(T::OnlinePlayers, {std::to_wstring(status.members.size()), std::to_wstring(status.slots)}),
+             TypeRole::Label, rx, OnlineTop + 36, rw, Palette::TextSecondary);
+        const float top = OnlineListTop, card_h = OnlineBottom - top;
+        Round(rx, top, rw, card_h, 18, Palette::Surface, 0.86f);
+        Outline(rx + 0.5f, top + 0.5f, rw - 1, card_h - 1, 18, 0xffffff, page.in_chat ? 0.5f : 0.06f);
+        const float x = rx + 20, w = rw - 40;
+        if (page.chat.picking) {
+            Type(Upper(Tr(T::ChatQuick)), TypeRole::Caps, x, top + 18, w, Palette::TextSecondary);
+            for (std::size_t i = 0; i < Online::QuickPhrases.size(); ++i) {
+                const float y = top + 46 + static_cast<float>(i) * 50;
+                const bool active = i == page.chat.phrase;
+                if (active) FocusGlow(x, y, w, 44, 12, 1);
+                Round(x, y, w, 44, 12, active ? 0x333537 : Palette::Canvas, active ? 1.0f : 0.55f);
+                Type(Tr(QuickPhraseText(Online::QuickPhrases[i])), TypeRole::Body, x + 18, y + 11, w - 36,
+                     Palette::Text);
+            }
+            return;
+        }
+        const float bottom = OnlineBottom - (page.chat_notice.empty() ? 24.0f : 52.0f);
+        if (page.chat_lines.empty()) {
+            const float middle = top + card_h / 2;
+            Icon(UiIcon::Globe, rx + rw / 2 - 20, middle - 72, Palette::TextSecondary, 40);
+            Type(Tr(T::ChatEmpty), TypeRole::BodyLarge, rx + 48, middle - 16, rw - 96, Palette::Text, 1,
+                 TextAlign::Center, 3);
+        } else {
+            ChatHistory(page.chat_lines, page.chat.scroll, x, top + 16, w, bottom);
+        }
+        if (!page.chat_notice.empty())
+            Type(page.chat_notice, TypeRole::Label, x, bottom + 14, w, Palette::Warning, 1, TextAlign::Center);
+    }
+    void DrawOnlineShare(const LibraryView& view, std::wstring_view user) {
+        const auto& page = view.online;
+        const auto& status = page.status;
+        const float rx = OnlineRightX, rw = OnlineRightWidth;
+        Type(Tr(T::OnlineShareTitle), TypeRole::HeadlineMedium, rx, OnlineTop - 2, rw, Palette::Text);
+        Type(Tr(T::OnlineNotListed), TypeRole::Label, rx, OnlineTop + 36, rw, Palette::TextSecondary);
+        const float top = OnlineListTop, card_h = OnlineBottom - top;
+        Round(rx, top, rw, card_h, 18, Palette::Surface, 0.86f);
+        Outline(rx + 0.5f, top + 0.5f, rw - 1, card_h - 1, 18, 0xffffff, 0.06f);
+        if (!OnlineHosting(status)) {
+            const float middle = top + card_h / 2;
+            Icon(UiIcon::Globe, rx + rw / 2 - 20, middle - 72, Palette::TextSecondary, 40);
+            Type(Tr(T::OnlineHostIntro), TypeRole::BodyLarge, rx + 48, middle - 16, rw - 96, Palette::Text, 1,
+                 TextAlign::Center, 3);
+            return;
+        }
+        const float x = rx + 28, w = rw - 56;
+        const std::wstring port = std::to_wstring(status.port);
+        const std::wstring local = status.local_address.empty() ? std::wstring{} : OnlineWiden(status.local_address);
+        float y = top + 24;
+        // On the same network: the console's own address.
+        Type(Upper(Tr(T::OnlineShareLocal)), TypeRole::Caps, x, y, w, Palette::TextSecondary);
+        Type(local.empty() ? std::wstring{Tr(T::OnlineThisConsole)} + L" : " + port : local + L" : " + port,
+             TypeRole::HeadlineMedium, x, y + 22, w, Palette::Text);
+        Type(Tr(T::OnlineShareLocalHow), TypeRole::Body, x, y + 62, w, Palette::TextHint);
+        // Over the internet: the router has to send the port to this console.
+        y += 112;
+        Type(Upper(Tr(T::OnlineShareInternet)), TypeRole::Caps, x, y, w, Palette::TextSecondary);
+        Type(I18n::Format(T::OnlineShareInternetHow,
+                          {port, local.empty() ? std::wstring{Tr(T::OnlineThisConsole)} : local}),
+             TypeRole::Body, x, y + 24, w, Palette::TextHint, 1, TextAlign::Leading, 3);
+        // Who is in the room.
+        y += 120;
+        Round(x, y - 12, w, 1, 0.5f, 0xffffff, 0.08f);
+        Type(Upper(I18n::Format(T::OnlinePlayers, {std::to_wstring(status.members.size()),
+                                                    std::to_wstring(status.slots ? status.slots : page.fields.slots)})),
+             TypeRole::Caps, x, y + 4, w, Palette::TextSecondary);
+        const std::string own = OnlineNickname(page, user);
+        y += 30;
+        for (const auto& member : status.members) {
+            if (y + 28 > OnlineBottom - 12) break;
+            std::wstring name = OnlineWiden(member.nickname);
+            if (member.nickname == own) name += L"  (" + std::wstring{Tr(T::OnlineYouHost)} + L")";
+            Icon(UiIcon::User, x, y + 3, Palette::TextSecondary, 18);
+            Type(name, TypeRole::LabelLarge, x + 28, y, w - 28, Palette::Text);
+            y += 30;
+        }
+    }
+    /// The Online tab's prompts: what A does on the focused row, the mode switch, the list's
+    /// refresh and Back; the page's notice at the right.
+    void DrawOnlineFooter(const LibraryView& view, float x, float y) {
+        const auto& page = view.online;
+        const auto phase = page.status.phase;
+        if (page.nextendo) {
+            DrawNextendoFooter(view, x, y);
+            return;
+        }
+        if (page.in_chat) {
+            const bool picking = page.chat.picking;
+            x += ControlPrompt(Navigation::Play, Tr(picking ? T::ChatSend : T::ChatWrite), x, y);
+            if (!picking) x += ControlPrompt(Navigation::Rescan, Tr(T::ChatQuick), x, y);
+            ControlPrompt(Navigation::Back, Tr(T::Back), x, y);
+            return;
+        }
+        T play = T::Change;
+        if (page.host) {
+            if (page.host_selected == OnlinePage::HostCreate)
+                play = OnlineHosting(page.status) ? T::OnlineClose : T::OnlineCreate;
+        } else if (OnlineInRooms(page)) {
+            play = T::OnlineJoin;
+        } else if (page.selected == OnlinePage::Connect) {
+            play = phase == Online::Phase::Joined || phase == Online::Phase::Joining ? T::OnlineLeave : T::OnlineJoin;
+        }
+        x += ControlPrompt(Navigation::Play, Tr(play), x, y);
+        x += ControlPrompt(Navigation::Pin, Tr(page.host ? T::OnlineModeJoin : T::OnlineModeHost), x, y);
+        if (!page.host) x += ControlPrompt(Navigation::Rescan, Tr(T::OnlineRefresh), x, y);
+        x += ControlPrompt(Navigation::Triggers, Tr(T::NetNextendo), x, y);
+        x += ControlPrompt(Navigation::Back, Tr(T::Back), x, y);
+        OnlineFooterNotice(view, x, y);
+    }
+    /// The page's notice, at the right of the prompts.
+    void OnlineFooterNotice(const LibraryView& view, float x, float y) {
+        const float right = 1280 - LibraryLayout::Margin;
+        if (view.system.notice.empty() || x + 120 > right) return;
+        Type(view.system.notice, TypeRole::Label, x, y + 8, right - x, Palette::TextHint, 1, TextAlign::Trailing);
+    }
+    void DrawNextendoFooter(const LibraryView& view, float x, float y) {
+        using Network::Nextendo::Phase;
+        const auto& page = view.online.nx;
+        std::optional<T> play;
+        if (page.in_games) {
+            if (NextendoRowEntry(page, page.game, view.scan.entries) != NextendoPage::NoEntry) play = T::Play;
+        } else {
+            switch (page.selected) {
+            case NextendoPage::Account:
+                if (page.view.phase != Phase::SigningIn) play = NextendoSignedIn(page) ? T::NxSignOut : T::NxSignIn;
+                break;
+            default: play = T::Change; break;
+            }
+        }
+        if (play) x += ControlPrompt(Navigation::Play, Tr(*play), x, y);
+        if (!page.in_games && !DefaultAddress(page.selected).empty()) {
+            x += ControlPrompt(Navigation::Pin, Tr(page.show_addresses ? T::NxAddressHide : T::NxAddressShow), x, y);
+            x += ControlPrompt(Navigation::Options, Tr(T::NxAddressRestore), x, y);
+        }
+        x += ControlPrompt(Navigation::Rescan, Tr(T::NxCatalogRefresh), x, y);
+        x += ControlPrompt(Navigation::Triggers, Tr(T::NetRooms), x, y);
+        x += ControlPrompt(Navigation::Back, Tr(page.view.phase == Phase::SigningIn ? T::NxCancelSignIn : T::Back), x, y);
+        OnlineFooterNotice(view, x, y);
+    }
     /// The Settings tab: the categories at the left with the emulator's data under them, and the
     /// rows of the focused category at the right, live while the list has the focus.
     void DrawSettings(const LibraryView& view) {
@@ -1658,7 +2640,10 @@ private:
                 const auto label = ControllerLabel(view.panel.devices, view.options.controller_id);
                 summary = view.options.controller_id.empty() ? I18n::Format(T::AutomaticValue, {label}) : label;
             } else {
-                summary = KeysValue(status) + L" · " + FirmwareValue(status);
+                // Firmware newer than the keys: the version first, then the warning in place of the keys.
+                summary = status.keys_ready && status.versions.KeysOlderThanFirmware() ?
+                    FirmwareValue(status) + L" · " + std::wstring{Tr(T::KeysOutdated)} :
+                    KeysValue(status) + L" · " + FirmwareValue(status);
             }
             const unsigned color = chosen ? Palette::Text : Palette::TextSecondary;
             Icon(icons[i], x + 18, y + (h - 22) / 2, color, 22);
@@ -1676,9 +2661,11 @@ private:
             Round(x, y, w, 204, 18, Palette::Surface, 0.82f);
             Outline(x + 0.5f, y + 0.5f, w - 1, 203, 18, 0xffffff, 0.06f);
             Type(Tr(T::EmulatorData), TypeRole::Caps, x + 20, y + 20, 200, Palette::TextSecondary);
-            const auto keys = Tr(status.keys_ready ? T::KeysReady : T::KeysMissing);
+            // Keys older than the firmware still run games, but part of the firmware stays sealed.
+            const bool outdated = status.keys_ready && status.versions.KeysOlderThanFirmware();
+            const auto keys = Tr(!status.keys_ready ? T::KeysMissing : outdated ? T::KeysOutdated : T::KeysReady);
             const float chip = MeasureType(keys, TypeRole::Label) + 24;
-            Chip(keys, x + w - 20 - chip, y + 15, status.keys_ready ? Palette::Text : Palette::Warning);
+            Chip(keys, x + w - 20 - chip, y + 15, status.keys_ready && !outdated ? Palette::Text : Palette::Warning);
             const float tile_w = (w - 40 - 12) / 2;
             const auto tile = [&](float tx, std::wstring_view label, const std::wstring& value) {
                 Round(tx, y + 54, tile_w, 68, 12, Palette::Canvas, 0.7f);
@@ -1705,14 +2692,37 @@ private:
         static constexpr std::array<T, HomeRowCount> about{T::SystemSubtitle, T::GraphicsSubtitle, T::ControllerSubtitle,
                                                            T::FilesSubtitle};
         const float px = SettingsPaneX, pw = SettingsPaneWidth;
-        Type(Tr(pages[category]), TypeRole::HeadlineLarge, px, 122, pw, Palette::Text);
-        Type(Tr(about[category]), TypeRole::Body, px, 176, pw, Palette::TextSecondary);
+        // A controller section's own title replaces the page's (controller_sections.h).
+        T page_title = pages[category], page_about = about[category];
+        if (category == HomeControllers && view.controller_panel) {
+            switch (view.controller_section) {
+            case SectionRightStick: page_title = T::RightStickPage; page_about = T::ControllerSectionSubtitle; break;
+            case SectionMouse: page_title = T::MousePage; page_about = T::ControllerSectionSubtitle; break;
+            case SectionRumble: page_title = T::RumbleRow; page_about = T::ControllerSectionSubtitle; break;
+            case SectionGyro: page_title = T::GyroPage; page_about = T::GyroTurnOnInGame; break;
+            case SectionDsu: page_title = T::DsuPage; page_about = T::DsuPageSubtitle; break;
+            default: break;
+            }
+        }
+        // As a graphics section's (graphics_page.h).
+        if (category == HomeGraphics && view.graphics.open && view.graphics.cursor.section) {
+            page_title = GraphicsSectionTitle(*view.graphics.cursor.section);
+            page_about = GraphicsSectionHint(*view.graphics.cursor.section);
+        }
+        if (category == HomeSystem && view.system.stats_open) {
+            page_title = T::PerformanceStats;
+            page_about = T::StatsPageHint;
+        }
+        Type(Tr(page_title), TypeRole::HeadlineLarge, px, 122, pw, Palette::Text);
+        Type(Tr(page_about), TypeRole::Body, px, 176, pw, Palette::TextSecondary);
         const auto rows = SettingsRows(view, category);
         if (rows.empty()) return;
-        const std::size_t selected = !in_pane ? SIZE_MAX :
-            category == HomeSystem ? view.system.selected :
-            category == HomeGraphics ? view.graphics.selected :
+        std::size_t selected = !in_pane ? SIZE_MAX :
+            category == HomeSystem ? (view.system.stats_open ? view.system.stats_selected : view.system.selected) :
+            category == HomeGraphics ? view.graphics.cursor.selected :
             category == HomeFiles ? configuration.selected : view.controller_row;
+        // A live list (the DSU page's) can shrink between the session's step and this draw.
+        if (selected != SIZE_MAX && selected >= rows.size()) selected = rows.size() - 1;
         const std::size_t visible = std::min(rows.size(), SettingsVisibleRows);
         const std::size_t first = selected != SIZE_MAX && selected >= visible ? selected - visible + 1 : 0;
         const float card_h = visible * SettingsRowStride - (SettingsRowStride - SettingsRowHeight) + 24;
@@ -1800,7 +2810,24 @@ private:
         brush->SetColor(D2D1::ColorF(0, 0, 0, 0.86f));
         target->FillRectangle(D2D1::RectF(0, 0, 1280, 720), brush.Get());
         Round(L::EditorX, L::EditorY, K::Width, K::Height, 22, Palette::Surface);
-        DrawTextEntryPanel(*this, {*page.name_editor, Tr(T::UserName), Tr(T::NameEditorHint), page.editor_notice},
+        T title = T::UserName, hint = T::NameEditorHint;
+        switch (page.editor_purpose) {
+        case EditorPurpose::OnlineNickname: title = T::OnlineNickname; hint = T::OnlineNicknameEditorHint; break;
+        case EditorPurpose::OnlineAddress: title = T::OnlineAddress; hint = T::OnlineAddressEditorHint; break;
+        case EditorPurpose::OnlinePort: title = T::OnlinePort; hint = T::OnlinePortEditorHint; break;
+        case EditorPurpose::OnlinePassword: title = T::OnlinePassword; hint = T::OnlinePasswordEditorHint; break;
+        case EditorPurpose::RoomPassword: title = T::OnlineRoomPassword; hint = T::OnlinePasswordEditorHint; break;
+        case EditorPurpose::HostName: title = T::OnlineRoomName; hint = T::OnlineRoomNameEditorHint; break;
+        case EditorPurpose::HostSlots: title = T::OnlineSlots; hint = T::OnlineSlotsEditorHint; break;
+        case EditorPurpose::HostPort: title = T::OnlinePort; hint = T::OnlinePortEditorHint; break;
+        case EditorPurpose::HostPassword: title = T::OnlinePassword; hint = T::OnlinePasswordEditorHint; break;
+        case EditorPurpose::ChatMessage: title = T::ChatMessageTitle; hint = T::ChatEditorHint; break;
+        case EditorPurpose::DsuAddress: title = T::DsuAddTitle; hint = T::DsuPageSubtitle; break;
+        case EditorPurpose::NextendoServer: title = T::NxServer; hint = T::NxServerEditorHint; break;
+        case EditorPurpose::NextendoNat: title = T::NxNat; hint = T::NxNatEditorHint; break;
+        case EditorPurpose::UserName: break;
+        }
+        DrawTextEntryPanel(*this, {*page.name_editor, Tr(title), Tr(hint), page.editor_notice},
                            L::EditorX, L::EditorY);
         const float left = L::EditorX + K::Left;
         const float footer = L::EditorY + K::Footer;
@@ -1879,11 +2906,14 @@ private:
             Round(x + 5, y + 14, 12, 4, 1, Palette::Text);
             return 30 + PromptLabel(label, x + 30, y) + 28;
         }
-        if (action == Navigation::Tabs) {
+        if (action == Navigation::Tabs || action == Navigation::Triggers) {
             const bool keyboard = prompt_family == PromptFamily::Keyboard;
             const bool nintendo = prompt_family == PromptFamily::Nintendo;
-            const std::wstring_view previous = keyboard ? L"Q" : nintendo ? L"L" : L"LB";
-            const std::wstring_view next = keyboard ? L"E" : nintendo ? L"R" : L"RB";
+            const bool triggers = action == Navigation::Triggers;
+            const std::wstring_view previous = triggers ? (keyboard ? L"PgUp" : nintendo ? L"ZL" : L"LT")
+                                                        : (keyboard ? L"Q" : nintendo ? L"L" : L"LB");
+            const std::wstring_view next = triggers ? (keyboard ? L"PgDn" : nintendo ? L"ZR" : L"RT")
+                                                    : (keyboard ? L"E" : nintendo ? L"R" : L"RB");
             const float first = BadgeWidth(previous), second = BadgeWidth(next);
             Badge(previous, x + first / 2, y + 16, Palette::Text);
             Badge(next, x + first + 6 + second / 2, y + 16, Palette::Text);
@@ -2033,24 +3063,43 @@ private:
                 const auto discard = I18n::Format(T::PulseDiscardConfirm, {PromptKey(Navigation::Play).letters});
                 in_place(option, pulse, game.pulse_saved.empty() ? std::wstring_view{} : std::wstring_view{discard});
             } else if (option == GameOption::Graphics && view.graphics && view.global_graphics) {
-                // The rows of Settings > Graphics, each one the game's own or what it follows, then
-                // the ones only a game has. They do not all fit: the window follows the focus.
-                const bool advanced = IsAdvancedRow(static_cast<GraphicsRow>(view.graphics_row));
-                Type(Tr(advanced ? T::GameGraphicsAdvancedHint : T::GameGraphicsHint), TypeRole::Body, 56, 222, 1168,
-                     Palette::TextSecondary);
+                // The graphics sections and the reset row, or the open section's rows: each one the
+                // game's own or what it follows. They may not all fit: the window follows the focus.
+                const auto& cursor = view.graphics_cursor;
+                const auto focused_row = GraphicsCursorRow(cursor, true);
+                const bool advanced = focused_row && IsAdvancedRow(*focused_row) && *focused_row != GraphicsRow::ResetAdvanced;
+                std::wstring header{Tr(advanced ? T::GameGraphicsAdvancedHint : T::GameGraphicsHint)};
+                if (cursor.section) header = std::wstring{Tr(GraphicsSectionTitle(*cursor.section))} + L" · " + header;
+                Type(header, TypeRole::Body, 56, 222, 1168, Palette::TextSecondary);
+                std::vector<SettingsRow> items;
+                if (!cursor.section) {
+                    for (const GraphicsSection section : GraphicsSections(true))
+                        items.push_back({SettingsRow::Kind::Open, std::wstring{Tr(GraphicsSectionTitle(section))},
+                                         std::wstring{Tr(GraphicsSectionHint(section))}, {}});
+                    items.push_back({SettingsRow::Kind::Open, std::wstring{Tr(GraphicsRowTitle(GraphicsRow::ResetAdvanced))},
+                                     GraphicsRowHint(GraphicsRow::ResetAdvanced), {}});
+                } else {
+                    for (const GraphicsRow row : GraphicsSectionRows(*cursor.section, true))
+                        items.push_back({SettingsRow::Kind::Choice, std::wstring{Tr(GraphicsRowTitle(row))},
+                                         GraphicsRowHint(row),
+                                         GameGraphicsRowValue(*view.global_graphics, *view.graphics, row)});
+                }
                 const bool focused = view.page.focus == GameOptionsFocus::Content;
                 static constexpr std::size_t Visible = 6;
-                const std::size_t first = view.graphics_row >= Visible ? view.graphics_row - Visible + 1 : 0;
-                for (std::size_t i = first; i < first + Visible; ++i) {
-                    const auto row = static_cast<GraphicsRow>(i);
-                    const SettingsRow item{row == GraphicsRow::ResetAdvanced ? SettingsRow::Kind::Open : SettingsRow::Kind::Choice,
-                                           std::wstring{Tr(GraphicsRowTitle(row))}, std::wstring{Tr(GraphicsRowHint(row))},
-                                           GameGraphicsRowValue(*view.global_graphics, *view.graphics, row)};
+                const std::size_t shown = std::min(items.size(), Visible);
+                const std::size_t first = cursor.selected >= Visible ? cursor.selected - Visible + 1 : 0;
+                for (std::size_t i = first; i < first + shown && i < items.size(); ++i) {
                     const float y = 262 + static_cast<float>(i - first) * SettingsRowStride;
-                    DrawSettingsRow(item, 56, y, 1168, SettingsRowHeight, focused && i == view.graphics_row, 1.0f);
+                    DrawSettingsRow(items[i], 56, y, 1168, SettingsRowHeight, focused && i == cursor.selected, 1.0f);
                 }
                 ScrollIndicator(1232, 262, Visible * SettingsRowStride - (SettingsRowStride - SettingsRowHeight), first,
-                                Visible, GameGraphicsRowCount);
+                                Visible, items.size());
+                if (focused) {
+                    float next = 56;
+                    next += ControlPrompt(Navigation::Play, Tr(cursor.section ? T::Change : T::Open), next, footer);
+                    ControlPrompt(Navigation::Refresh, Tr(T::GameGraphicsSync), next, footer);
+                    back_prompt(Tr(T::Back));
+                }
             } else if (option == GameOption::Remove) {
                 const bool external = IsStoragePath(game.launch_path);
                 in_place(option, Tr(external ? T::GameRemoveExternal :
@@ -2128,41 +3177,75 @@ private:
         }
 
     }
+    /// A picture file in memory (PNG, JPEG...) decoded to side x side; null when it is not one.
+    ComPtr<ID2D1Bitmap1> DecodeSquare(const void* data, std::size_t size, UINT side) {
+        ComPtr<ID2D1Bitmap1> bitmap;
+        if (size == 0 || size > 0xffffffffu) return bitmap;
+        try {
+            ComPtr<IWICStream> stream;
+            winrt::check_hresult(wic->CreateStream(&stream));
+            winrt::check_hresult(stream->InitializeFromMemory(static_cast<BYTE*>(const_cast<void*>(data)),
+                                                             static_cast<DWORD>(size)));
+            ComPtr<IWICBitmapDecoder> decoder;
+            winrt::check_hresult(wic->CreateDecoderFromStream(stream.Get(), nullptr,
+                WICDecodeMetadataCacheOnDemand, &decoder));
+            ComPtr<IWICBitmapFrameDecode> frame;
+            winrt::check_hresult(decoder->GetFrame(0, &frame));
+            UINT w, h;
+            winrt::check_hresult(frame->GetSize(&w, &h));
+            if (w == 0 || h == 0 || w > 4096 || h > 4096)
+                winrt::throw_hresult(E_INVALIDARG);
+            ComPtr<IWICBitmapScaler> scaler;
+            winrt::check_hresult(wic->CreateBitmapScaler(&scaler));
+            winrt::check_hresult(scaler->Initialize(frame.Get(), side, side, WICBitmapInterpolationModeFant));
+            ComPtr<IWICFormatConverter> converter;
+            winrt::check_hresult(wic->CreateFormatConverter(&converter));
+            winrt::check_hresult(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+            winrt::check_hresult(target->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bitmap));
+        } catch (const winrt::hresult_error&) {
+            bitmap.Reset();
+        }
+        return bitmap;
+    }
     /// The entry's icon decoded to 256x256, or nullptr while it is not read (or not a picture).
     ID2D1Bitmap1* CoverBitmap(const LibraryEntry& entry) {
         // The launch path is unique; relative paths repeat across internal and USB sources.
         auto found = covers.find(entry.launch_path);
         if (found == covers.end()) {
             if (entry.icon.empty()) return nullptr;
-            ComPtr<ID2D1Bitmap1> bitmap;
-            try {
-                ComPtr<IWICStream> stream;
-                winrt::check_hresult(wic->CreateStream(&stream));
-                winrt::check_hresult(stream->InitializeFromMemory(const_cast<BYTE*>(entry.icon.data()),
-                                                                 static_cast<DWORD>(entry.icon.size())));
-                ComPtr<IWICBitmapDecoder> decoder;
-                winrt::check_hresult(wic->CreateDecoderFromStream(stream.Get(), nullptr,
-                    WICDecodeMetadataCacheOnDemand, &decoder));
-                ComPtr<IWICBitmapFrameDecode> frame;
-                winrt::check_hresult(decoder->GetFrame(0, &frame));
-                UINT w, h;
-                winrt::check_hresult(frame->GetSize(&w, &h));
-                if (w == 0 || h == 0 || w > 4096 || h > 4096)
-                    winrt::throw_hresult(E_INVALIDARG);
-                ComPtr<IWICBitmapScaler> scaler;
-                winrt::check_hresult(wic->CreateBitmapScaler(&scaler));
-                winrt::check_hresult(scaler->Initialize(frame.Get(), 256, 256, WICBitmapInterpolationModeFant));
-                ComPtr<IWICFormatConverter> converter;
-                winrt::check_hresult(wic->CreateFormatConverter(&converter));
-                winrt::check_hresult(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
-                winrt::check_hresult(target->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bitmap));
-            } catch (const winrt::hresult_error&) {}
+            auto bitmap = DecodeSquare(entry.icon.data(), entry.icon.size(), 256);
             // The rail and four rows of the collection: 256x256 BGRA, 256 KiB each.
             if (covers.size() >= MaxCovers) covers.clear();
             found = covers.emplace(entry.launch_path, std::move(bitmap)).first;
         }
         return found->second.Get();
+    }
+    /// The Nextendo account picture (128x128), decoded once per download; null: draw the initial.
+    ID2D1Bitmap1* AvatarBitmap(const std::shared_ptr<const std::string>& bytes) {
+        if (bytes != avatar_source) {
+            avatar_source = bytes;
+            avatar_bitmap = bytes ? DecodeSquare(bytes->data(), bytes->size(), 128) : ComPtr<ID2D1Bitmap1>{};
+        }
+        return avatar_bitmap.Get();
+    }
+    /// A round picture at (x, y), size across, under a hairline ring.
+    void RoundPicture(ID2D1Bitmap1* bitmap, float x, float y, float size) {
+        if (!circle_mask) {
+            ComPtr<ID2D1Factory> factory;
+            target->GetFactory(&factory);
+            winrt::check_hresult(factory->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(0.5f, 0.5f), 0.5f, 0.5f),
+                                                                &circle_mask));
+        }
+        D2D1_LAYER_PARAMETERS1 layer{};
+        layer.contentBounds = D2D1::RectF(x, y, x + size, y + size);
+        layer.geometricMask = circle_mask.Get();
+        layer.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        layer.maskTransform = D2D1::Matrix3x2F::Scale(size, size) * D2D1::Matrix3x2F::Translation(x, y);
+        layer.opacity = 1;
+        target->PushLayer(&layer, nullptr);
+        target->DrawBitmap(bitmap, D2D1::RectF(x, y, x + size, y + size), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        target->PopLayer();
     }
     void Cover(const LibraryEntry& entry, float x, float y, float size, float alpha = 1) {
         Round(x, y, size, size, 12, Palette::Graphite, alpha);
@@ -2417,6 +3500,9 @@ private:
     /// The backdrop's drift moves a pixel or so a frame over blurred art: 30 frames a second show
     /// it as smooth as 60, at half the redraws of an idle library. Presses still draw at once.
     static constexpr auto AmbientFrame = std::chrono::milliseconds{30};
+    /// The online mark breathes slowly: 20 frames a second are enough.
+    static constexpr auto PulseFrame = std::chrono::milliseconds{50};
+    bool online_pulse{};
     /// Two screens of the grid and a mod's gallery: 640 px wide at most, ~0.6 MiB each.
     static constexpr size_t MaxPictures = 48;
     ComPtr<ID3D11DeviceContext> context;
@@ -2442,6 +3528,12 @@ private:
     bool header_shown{};
     TileKey focused_tile, left_tile;
     bool rows_shown{};
+    std::size_t online_first{}; ///< The first public room the Online tab shows.
+    std::size_t nextendo_first{}; ///< The first catalog game the Nextendo view shows.
+    std::string nextendo_qr_link;          ///< What nextendo_qr encodes.
+    std::optional<Ui::QrCode> nextendo_qr; ///< The sign-in's pairing link as a QR code.
+    ComPtr<ID2D1Bitmap1> jadyx_logo;       ///< Assets/JadyxLogo.png, over the QR code's centre.
+    bool jadyx_logo_tried{};               ///< Loaded once; a missing file leaves a white centre.
     bool animating{};
     bool ambient{}; ///< The backdrop shows, so it drifts.
     Tween::Clock::time_point ambient_epoch{Tween::Clock::now()}, last_frame{};
@@ -2458,6 +3550,9 @@ private:
     Tween tab_slide{0, std::chrono::milliseconds{260}, EaseFocus};
     Tween filter_slide{0, std::chrono::milliseconds{260}, EaseFocus};
     ComPtr<ID2D1RoundedRectangleGeometry> cover_mask;
+    ComPtr<ID2D1EllipseGeometry> circle_mask;   ///< Unit circle: the round account pictures.
+    std::shared_ptr<const std::string> avatar_source; ///< The bytes avatar_bitmap was decoded from.
+    ComPtr<ID2D1Bitmap1> avatar_bitmap;         ///< The Nextendo account picture.
     /// Blurred covers, least recently used first.
     std::vector<std::pair<std::string, ComPtr<ID2D1Bitmap1>>> backdrops;
     std::string backdrop_now, backdrop_before;

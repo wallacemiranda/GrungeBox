@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "jadyx/settings/uwp_system_settings.h"
 
+#include <atomic>
 #include <type_traits>
 
 #include <winrt/Windows.Foundation.Collections.h>
@@ -19,18 +20,28 @@ constexpr auto GameLanguageKey = L"system_game_language";
 constexpr auto RegionKey = L"system_region";
 constexpr auto UserNameKey = L"system_user_name";
 constexpr auto PerformanceStatsKey = L"system_show_performance_stats";
+constexpr auto StatsProfileKey = L"system_stats_profile";
+constexpr auto StatsItemsKey = L"system_stats_items"; ///< The Custom profile's lines (OverlayItem bits).
+constexpr auto StatsNetworkKey = L"system_stats_network";
+constexpr auto StatsTextSizeKey = L"system_stats_text_size";
 constexpr auto AdultModsKey = L"system_show_adult_mods";
 constexpr auto PulseSessionsKey = L"system_pulse_sessions";
 constexpr auto PlayTimeKey = L"system_track_play_time";
-constexpr auto MultipleControllersKey = L"system_multiple_controllers";
 constexpr auto OfflineModeKey = L"system_offline_mode";
 constexpr auto MemoryEditWarnedKey = L"system_memory_edit_warned";
+constexpr auto Clock24hKey = L"system_clock_24h";
+constexpr auto SurroundSoundKey = L"system_surround_sound";
+constexpr auto GameDateKey = L"system_game_date"; ///< yyyymmdd, or -1 for the Xbox's date.
+std::atomic<bool> clock_24h_now{};
 constexpr auto GraphicsUpscalingKey = L"graphics_upscaling";
 constexpr auto GraphicsFrameGenKey = L"graphics_frame_gen";
 constexpr auto GraphicsShadersKey = L"graphics_shaders";
 constexpr auto GraphicsGpuFenceKey = L"graphics_gpu_fence";
 constexpr auto GraphicsAsyncRecordKey = L"graphics_async_record";
 constexpr auto GraphicsCpuWriteQueueKey = L"graphics_cpu_write_queue";
+constexpr auto GraphicsGpuFastPathsKey = L"graphics_gpu_fast_paths";
+constexpr auto GraphicsFixedCoreMapKey = L"graphics_fixed_core_map";
+constexpr auto GraphicsAstcArrayCapKey = L"graphics_astc_array_cap";
 
 /// Saved as the enum's value, or -1 for "follow the system". A value that is not a selectable
 /// option (an older or newer build's) also falls back to the system.
@@ -63,13 +74,25 @@ SystemSettings LoadSystemSettings() {
             settings.user_name = SanitizeUserName(
                 winrt::unbox_value<winrt::hstring>(values.Lookup(UserNameKey)).c_str());
         if (values.HasKey(PerformanceStatsKey)) settings.show_performance_stats = winrt::unbox_value<bool>(values.Lookup(PerformanceStatsKey));
+        if (values.HasKey(StatsProfileKey))
+            settings.stats.profile = static_cast<StatsProfile>(winrt::unbox_value<int32_t>(values.Lookup(StatsProfileKey)));
+        if (values.HasKey(StatsItemsKey))
+            settings.stats.custom_items = static_cast<std::uint32_t>(winrt::unbox_value<int32_t>(values.Lookup(StatsItemsKey)));
+        if (values.HasKey(StatsNetworkKey)) settings.stats.network = winrt::unbox_value<bool>(values.Lookup(StatsNetworkKey));
+        if (values.HasKey(StatsTextSizeKey))
+            settings.stats.text_size = static_cast<StatsTextSize>(winrt::unbox_value<int32_t>(values.Lookup(StatsTextSizeKey)));
+        settings.stats = SanitizeStatsOptions(settings.stats);
         if (values.HasKey(AdultModsKey)) settings.show_adult_mods = winrt::unbox_value<bool>(values.Lookup(AdultModsKey));
         if (values.HasKey(PulseSessionsKey)) settings.pulse_sessions = winrt::unbox_value<bool>(values.Lookup(PulseSessionsKey));
         if (values.HasKey(PlayTimeKey)) settings.track_play_time = winrt::unbox_value<bool>(values.Lookup(PlayTimeKey));
-        if (values.HasKey(MultipleControllersKey))
-            settings.multiple_controllers = winrt::unbox_value<bool>(values.Lookup(MultipleControllersKey));
         if (values.HasKey(OfflineModeKey)) settings.offline_mode = winrt::unbox_value<bool>(values.Lookup(OfflineModeKey));
         if (values.HasKey(MemoryEditWarnedKey)) settings.memory_edit_warned = winrt::unbox_value<bool>(values.Lookup(MemoryEditWarnedKey));
+        if (values.HasKey(Clock24hKey)) settings.clock_24h = winrt::unbox_value<bool>(values.Lookup(Clock24hKey));
+        if (values.HasKey(SurroundSoundKey)) settings.surround_sound = winrt::unbox_value<bool>(values.Lookup(SurroundSoundKey));
+        if (values.HasKey(GameDateKey)) {
+            const auto raw = winrt::unbox_value<int32_t>(values.Lookup(GameDateKey));
+            if (raw > 0) settings.game_date = ClampGameDate({raw / 10000, raw / 100 % 100, raw % 100});
+        }
     } catch (...) { /* Missing or invalid values keep following the system. */ }
     return settings;
 }
@@ -82,12 +105,23 @@ bool SaveSystemSettings(const SystemSettings& settings) {
         values.Insert(RegionKey, winrt::box_value(ChoiceValue(settings.region)));
         values.Insert(UserNameKey, winrt::box_value(winrt::hstring{SanitizeUserName(settings.user_name)}));
         values.Insert(PerformanceStatsKey, winrt::box_value(settings.show_performance_stats));
+        values.Insert(StatsProfileKey, winrt::box_value(static_cast<int32_t>(settings.stats.profile)));
+        values.Insert(StatsItemsKey, winrt::box_value(static_cast<int32_t>(settings.stats.custom_items)));
+        values.Insert(StatsNetworkKey, winrt::box_value(settings.stats.network));
+        values.Insert(StatsTextSizeKey, winrt::box_value(static_cast<int32_t>(settings.stats.text_size)));
         values.Insert(AdultModsKey, winrt::box_value(settings.show_adult_mods));
         values.Insert(PulseSessionsKey, winrt::box_value(settings.pulse_sessions));
         values.Insert(PlayTimeKey, winrt::box_value(settings.track_play_time));
-        values.Insert(MultipleControllersKey, winrt::box_value(settings.multiple_controllers));
         values.Insert(OfflineModeKey, winrt::box_value(settings.offline_mode));
         values.Insert(MemoryEditWarnedKey, winrt::box_value(settings.memory_edit_warned));
+        values.Insert(Clock24hKey, winrt::box_value(settings.clock_24h));
+        values.Insert(SurroundSoundKey, winrt::box_value(settings.surround_sound));
+        int32_t date = -1;
+        if (settings.game_date) {
+            const auto d = ClampGameDate(*settings.game_date);
+            date = d.year * 10000 + d.month * 100 + d.day;
+        }
+        values.Insert(GameDateKey, winrt::box_value(date));
         return true;
     } catch (...) { return false; }
 }
@@ -108,6 +142,12 @@ GraphicsSettings LoadGraphicsSettings() {
             settings.async_record = winrt::unbox_value<bool>(values.Lookup(GraphicsAsyncRecordKey));
         if (values.HasKey(GraphicsCpuWriteQueueKey))
             settings.cpu_write_queue = winrt::unbox_value<bool>(values.Lookup(GraphicsCpuWriteQueueKey));
+        if (values.HasKey(GraphicsGpuFastPathsKey))
+            settings.gpu_fast_paths = winrt::unbox_value<bool>(values.Lookup(GraphicsGpuFastPathsKey));
+        if (values.HasKey(GraphicsFixedCoreMapKey))
+            settings.fixed_core_map = winrt::unbox_value<bool>(values.Lookup(GraphicsFixedCoreMapKey));
+        if (const auto cap = LoadChoice(values, GraphicsAstcArrayCapKey, SelectableAstcArrayCaps()))
+            settings.astc_array_cap_mib = *cap;
     } catch (...) { /* Missing or invalid values keep the defaults. */ }
     // Saved by hand or by an older build with both on: FSR wins, as on a first install.
     if (IsFsr(settings.upscaling)) settings.frame_gen = false;
@@ -123,6 +163,9 @@ bool SaveGraphicsSettings(const GraphicsSettings& settings) {
         values.Insert(GraphicsGpuFenceKey, winrt::box_value(static_cast<int32_t>(settings.gpu_fence)));
         values.Insert(GraphicsAsyncRecordKey, winrt::box_value(settings.async_record));
         values.Insert(GraphicsCpuWriteQueueKey, winrt::box_value(settings.cpu_write_queue));
+        values.Insert(GraphicsGpuFastPathsKey, winrt::box_value(settings.gpu_fast_paths));
+        values.Insert(GraphicsFixedCoreMapKey, winrt::box_value(settings.fixed_core_map));
+        values.Insert(GraphicsAstcArrayCapKey, winrt::box_value(static_cast<int32_t>(settings.astc_array_cap_mib)));
         return true;
     } catch (...) { return false; }
 }
@@ -182,6 +225,12 @@ GameGraphics LoadGameGraphics(std::uint64_t program_id) {
         if (values.HasKey(async_record)) graphics.async_record = winrt::unbox_value<bool>(values.Lookup(async_record));
         const auto cpu_write_queue = GameGraphicsKey(L"cpu_write_queue", program_id);
         if (values.HasKey(cpu_write_queue)) graphics.cpu_write_queue = winrt::unbox_value<bool>(values.Lookup(cpu_write_queue));
+        const auto gpu_fast_paths = GameGraphicsKey(L"gpu_fast_paths", program_id);
+        if (values.HasKey(gpu_fast_paths)) graphics.gpu_fast_paths = winrt::unbox_value<bool>(values.Lookup(gpu_fast_paths));
+        const auto fixed_core_map = GameGraphicsKey(L"fixed_core_map", program_id);
+        if (values.HasKey(fixed_core_map)) graphics.fixed_core_map = winrt::unbox_value<bool>(values.Lookup(fixed_core_map));
+        const auto astc_array_cap = GameGraphicsKey(L"astc_array_cap", program_id);
+        graphics.astc_array_cap_mib = LoadChoice(values, astc_array_cap.c_str(), SelectableAstcArrayCaps());
         const auto slow_clock = GameGraphicsKey(L"slow_clock", program_id);
         if (values.HasKey(slow_clock)) graphics.slow_guest_clock = winrt::unbox_value<bool>(values.Lookup(slow_clock));
         const auto exact_reads = GameGraphicsKey(L"exact_gpu_reads", program_id);
@@ -211,6 +260,9 @@ bool SaveGameGraphics(std::uint64_t program_id, const GameGraphics& graphics) {
         SaveOverride(values, GameGraphicsKey(L"gpu_fence", program_id), graphics.gpu_fence);
         SaveOverride(values, GameGraphicsKey(L"async_record", program_id), graphics.async_record);
         SaveOverride(values, GameGraphicsKey(L"cpu_write_queue", program_id), graphics.cpu_write_queue);
+        SaveOverride(values, GameGraphicsKey(L"gpu_fast_paths", program_id), graphics.gpu_fast_paths);
+        SaveOverride(values, GameGraphicsKey(L"fixed_core_map", program_id), graphics.fixed_core_map);
+        SaveOverride(values, GameGraphicsKey(L"astc_array_cap", program_id), graphics.astc_array_cap_mib);
         SaveOverride(values, GameGraphicsKey(L"slow_clock", program_id),
                      graphics.slow_guest_clock ? std::optional<bool>{true} : std::nullopt);
         SaveOverride(values, GameGraphicsKey(L"exact_gpu_reads", program_id),
@@ -253,7 +305,7 @@ bool SaveGameOfflineMode(std::uint64_t program_id, std::optional<bool> offline) 
 ResolvedSystem ApplySystemSettings() {
     const auto locale = DetectSystemLocale();
     const auto settings = LoadSystemSettings();
-    VideoCore::performance_overlay_enabled.store(settings.show_performance_stats, std::memory_order_relaxed);
+    PublishStatsOverlay(settings.show_performance_stats, settings.stats);
     ApplyUpscaling(LoadGraphicsSettings().upscaling);
     const auto resolved = ResolveSystem(settings, locale);
     I18n::SetUiLanguage(*resolved.ui_language);
@@ -262,12 +314,29 @@ ResolvedSystem ApplySystemSettings() {
     // The console's nickname, which some games show; Eden's default is its own name.
     Settings::values.device_name.SetValue("Jadyx");
     Settings::values.airplane_mode.SetValue(settings.offline_mode);
+    clock_24h_now.store(settings.clock_24h, std::memory_order_relaxed);
+    // Surround lets the audio sink offer 5.1 when the Xbox outputs it (audio_core surround_layout.h).
+    Settings::values.sound_index.SetValue(settings.surround_sound ? Settings::AudioMode::Surround
+                                                                  : Settings::AudioMode::Stereo);
+    // The games' date: Eden adds custom_rtc_offset to the Xbox clock when the system starts. The
+    // offset moves whole days only, so the time of day stays the Xbox's.
+    const s64 rtc_offset = settings.game_date ? GameDateOffsetSeconds(*settings.game_date, TodayLocal()) : 0;
+    Settings::values.custom_rtc_enabled.SetValue(settings.game_date.has_value());
+    Settings::values.custom_rtc_offset.SetValue(rtc_offset);
+    LOG_INFO(Frontend, "System: game date {} (offset {} s), clock {} h",
+             settings.game_date ? I18n::ToUtf8(FormatGameDate(*settings.game_date)) : std::string{"Xbox"},
+             rtc_offset, settings.clock_24h ? 24 : 12);
+    LOG_INFO(Frontend, "System: surround sound {}", settings.surround_sound ? "on" : "off");
     LOG_INFO(Frontend, "System: Windows language {}, region {}; interface {}, game language {}, region {}",
              locale.languages.empty() ? std::string{"(none)"} : I18n::ToUtf8(locale.languages.front()),
              locale.region.empty() ? std::string{"(none)"} : I18n::ToUtf8(locale.region),
              I18n::ToUtf8(resolved.ui_language->tag), Settings::CanonicalizeEnum(resolved.game_language),
              Settings::CanonicalizeEnum(resolved.region));
     return resolved;
+}
+
+bool ClockIs24h() {
+    return clock_24h_now.load(std::memory_order_relaxed);
 }
 
 void ApplyUpscaling(Upscaling upscaling) {

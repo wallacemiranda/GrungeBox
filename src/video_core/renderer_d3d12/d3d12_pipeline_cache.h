@@ -69,11 +69,6 @@ void SetGeometryDroppedShader(u64 unique_hash);
 /// "pso_eviction=0").
 void SetPipelineEviction(bool enabled);
 
-/// true writes transform feedback from the vertex shader to storage buffers instead of stream
-/// output: the fallback for a spirv_to_dxil.dll without it, for A/B comparison. Covers the vertex
-/// shader alone. Set before boot (boot.cfg "xfb=storage").
-void SetTransformFeedbackStorage(bool enabled);
-
 /// Diagnostics: false never builds dormant PSOs ahead of their first draw, for A/B timing of the
 /// background prewarm. Set before boot (boot.cfg "pso_prewarm=0").
 void SetPipelinePrewarm(bool enabled);
@@ -84,6 +79,16 @@ void SetPipelinePrewarm(bool enabled);
 /// power of two. Defaults to 16, still experimental (see the .cpp). Set before boot (boot.cfg
 /// "cs_split=").
 void SetComputeWorkgroupSplit(u32 factor);
+
+/// Guest shuffles read their source lanes through indices the whole wave agrees on (on by default,
+/// "shuffle_wave_uniform=0" turns it off): the Series driver lowers WaveReadLaneAt as if its index
+/// were uniform, so a per-lane source reads the first lane's on every lane. Set before boot.
+void SetShuffleWaveUniform(bool enabled);
+
+/// Fragment shaders that pick a texture of a handle array per pixel sample a pool of the draw's
+/// distinct handles through a remap table (on by default, "texture_remap=0" turns it off and
+/// gives each array its own descriptors again). Set before boot.
+void SetTextureRemap(bool enabled);
 
 class ShaderCompiler;
 class TextureCacheRuntime;

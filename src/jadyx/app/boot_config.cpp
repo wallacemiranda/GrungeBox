@@ -28,6 +28,9 @@ void UseGameAdvancedGraphics(BootConfig& config, u64 program_id) {
     config.async_record = graphics.async_record;
     config.cpu_write_defer = graphics.cpu_write_queue ? VideoCore::FramePipeline::Mode::On
                                                       : VideoCore::FramePipeline::Mode::Off;
+    config.gpu_fast_paths = graphics.gpu_fast_paths;
+    config.cpu_write_all = true; // The queue's row queues every write: one switch.
+    config.fixed_core_map = graphics.fixed_core_map;
     if (program_id == 0) return;
     const GameAdvancedGraphics& advanced = game.advanced;
     config.anisotropy = advanced.anisotropy;
@@ -47,6 +50,9 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                 WriteDiag("boot.cfg: " + line);
             } else if (line == "jit_thunks=1" || line == "jit_thunks=0") {
                 config.jit_thunks = line == "jit_thunks=1";
+                WriteDiag("boot.cfg: " + line);
+            } else if (line == "jit_shared_cache=1" || line == "jit_shared_cache=0") {
+                config.jit_shared_cache = line == "jit_shared_cache=1";
                 WriteDiag("boot.cfg: " + line);
             } else if (line == "spare_heaps=1" || line == "spare_heaps=0") {
                 config.spare_heaps = line == "spare_heaps=1";
@@ -142,6 +148,9 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
             } else if (line == "guest_swap_prefetch=1" || line == "guest_swap_prefetch=0") {
                 config.guest_swap_prefetch = line == "guest_swap_prefetch=1";
                 WriteDiag("boot.cfg: " + line);
+            } else if (line == "guest_swap_pause_hosts=1" ||
+                       line == "guest_swap_pause_hosts=0") {
+                config.guest_swap_pause_hosts = line == "guest_swap_pause_hosts=1";
             } else if (line == "guest_swap_pause_fill=1" ||
                        line == "guest_swap_pause_fill=0") {
                 config.guest_swap_pause_fill = line == "guest_swap_pause_fill=1";
@@ -188,6 +197,20 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                     1U, 12U);
                 WriteDiag("boot.cfg: " + std::to_string(config.pso_boot_workers) +
                           " loading screen pipeline workers");
+            } else if (line.starts_with("pso_priority=")) {
+                config.pso_priority = std::min(
+                    static_cast<u32>(std::strtoul(line.c_str() + 13, nullptr, 10)), 4U);
+                WriteDiag("boot.cfg: pipeline build base priority level " +
+                          std::to_string(config.pso_priority));
+            } else if (line.starts_with("pso_boost=")) {
+                config.pso_boost = std::min(
+                    static_cast<u32>(std::strtoul(line.c_str() + 10, nullptr, 10)), 4U);
+                WriteDiag("boot.cfg: waited pipeline build priority level " +
+                          std::to_string(config.pso_boost));
+            } else if (line.starts_with("pso_lend=")) {
+                config.pso_lend = line != "pso_lend=0";
+                WriteDiag(config.pso_lend ? "boot.cfg: waiters lend their CPUs to pipeline builds"
+                                          : "boot.cfg: waiters keep their CPUs from pipeline builds");
             } else {
                 WriteDiag("boot.cfg: IGNORED unknown pipeline key " + line);
             }
@@ -313,6 +336,113 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                 }
                 continue;
             }
+            if (line.starts_with("gpu_capture_frames=")) {
+                config.material_capture_frames = static_cast<u32>(std::strtoul(line.c_str() + 19, nullptr, 10));
+                WriteDiag("boot.cfg: graphics capture spans " +
+                          std::to_string(config.material_capture_frames) + " new guest frames");
+                continue;
+            }
+            if (line.starts_with("gpu_capture_ps=")) {
+                // Hex pixel shader hashes, separated by ':' (deploy splits boot.cfg on commas).
+                config.full_gpu_capture_ps.clear();
+                std::string_view rest{line};
+                rest.remove_prefix(15);
+                while (!rest.empty() && config.full_gpu_capture_ps.size() < 8) {
+                    const std::size_t end = rest.find_first_of(":;+ ");
+                    const std::string_view token = rest.substr(0, end);
+                    u64 hash = 0;
+                    const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), hash, 16);
+                    if (ec == std::errc{} && hash != 0) config.full_gpu_capture_ps.push_back(hash);
+                    if (end == std::string_view::npos) break;
+                    rest.remove_prefix(end + 1);
+                }
+                WriteDiag("boot.cfg: full capture limited to " +
+                          std::to_string(config.full_gpu_capture_ps.size()) + " pixel shaders");
+                continue;
+            }
+            if (line == "glitch_hunt_menu=1") {
+                config.glitch_hunt_menu = true;
+                WriteDiag("boot.cfg: geometry glitch hunt menu enabled");
+                continue;
+            }
+            if (line == "jit_lock_exec=0") {
+                config.jit_lock_exec = false;
+                WriteDiag("boot.cfg: JIT code locked through its write view only");
+                continue;
+            }
+            if (line == "pso_menu=1") {
+                config.pso_menu = true;
+                WriteDiag("boot.cfg: waited pipeline build priority row in the quick menu");
+                continue;
+            }
+            if (line == "geo_hunt=1") {
+                config.geo_hunt = true;
+                WriteDiag("boot.cfg: geometry hunt enabled");
+                continue;
+            }
+            if (line == "geo_oob=0") {
+                config.geo_oob = false;
+                WriteDiag("boot.cfg: out-of-range index check off");
+                continue;
+            }
+            if (line == "geo_oob_fix=0") {
+                config.geo_oob_fix = false;
+                WriteDiag("boot.cfg: out-of-range triangles drawn as they are");
+                continue;
+            }
+            if (line.starts_with("geo_hunt_check_kb=") || line.starts_with("geo_hunt_upload_kb=")) {
+                const bool check = line.starts_with("geo_hunt_check_kb=");
+                u32 value{};
+                try {
+                    value = static_cast<u32>(std::stoul(line.substr(line.find('=') + 1)));
+                } catch (...) {
+                    value = 0;
+                }
+                (check ? config.geo_hunt_check_kb : config.geo_hunt_upload_kb) = value;
+                WriteDiag(std::string{"boot.cfg: geometry hunt "} + (check ? "check" : "upload") +
+                          " budget KiB " + std::to_string(value));
+                continue;
+            }
+            if (line.starts_with("glitch_frames=")) {
+                try {
+                    config.glitch_frames = static_cast<u32>(std::stoul(line.substr(14)));
+                } catch (...) {
+                    config.glitch_frames = 0;
+                }
+                WriteDiag("boot.cfg: glitch capture frames " + std::to_string(config.glitch_frames));
+                continue;
+            }
+            if (line == "shuffle_wave_uniform=0" || line == "shuffle_wave_uniform=1") {
+                config.shuffle_wave_uniform = line.back() == '1';
+                WriteDiag(std::string{"boot.cfg: shuffle_wave_uniform "} +
+                          (config.shuffle_wave_uniform ? "on" : "off"));
+                continue;
+            }
+            if (line == "bc_3d=decode" || line == "bc_3d=hdr" || line == "bc_3d=native") {
+                config.bc_3d_mode = line == "bc_3d=decode" ? 2 : line == "bc_3d=hdr" ? 1 : 0;
+                WriteDiag(std::string{"boot.cfg: D3D12 block-compressed 3D textures "} +
+                          (config.bc_3d_mode == 2   ? "decoded on the CPU"
+                           : config.bc_3d_mode == 1 ? "decoded on the CPU when BC6H"
+                                                    : "stay compressed"));
+                continue;
+            }
+            if (line == "texture_remap=0" || line == "texture_remap=1") {
+                config.texture_remap = line.back() == '1';
+                WriteDiag(std::string{"boot.cfg: texture_remap "} +
+                          (config.texture_remap ? "on" : "off"));
+                continue;
+            }
+            if (line == "precise_writes=0" || line == "precise_writes=1") {
+                config.precise_writes = line.back() == '1';
+                WriteDiag(std::string{"boot.cfg: precise_writes "} + (config.precise_writes ? "on" : "off"));
+                continue;
+            }
+            if (line == "semaphore_order=strict" || line == "semaphore_order=supersede") {
+                config.semaphore_order_strict = line.ends_with("strict");
+                WriteDiag(std::string("boot.cfg: semaphore order ") +
+                          (config.semaphore_order_strict ? "strict" : "supersede"));
+                continue;
+            }
             if (line == "exact_gpu_reads=0" || line == "exact_gpu_reads=1") {
                 config.exact_gpu_reads = line.back() == '1';
                 WriteDiag(std::string("boot.cfg: exact GPU reads ") + (*config.exact_gpu_reads ? "on" : "off"));
@@ -344,6 +474,7 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                 config.cpu_pin = value == "cores"   ? CpuPin::Cores
                                  : value == "split" ? CpuPin::Split
                                                     : CpuPin::Off;
+                config.cpu_pin_from_boot_cfg = true;
                 WriteDiag("boot.cfg: cpu_pin " + value);
                 continue;
             }
@@ -352,6 +483,7 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                     Common::Windows::CpuPinTopology : std::string_view{line}.substr(12);
                 if (Common::Windows::SetCpuPinMap(map)) {
                     config.cpu_pin = Common::Windows::CpuPin::Map;
+                    config.cpu_pin_from_boot_cfg = true;
                     WriteDiag("boot.cfg: cpu_pin map " + std::string(map));
                 } else {
                     WriteDiag("boot.cfg: cpu_pin map does not parse, ignored: " + line);
@@ -438,6 +570,9 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                 line.starts_with("wait_small_draws=") ||
                 line.starts_with("pso_workers=") ||
                 line.starts_with("pso_boot_workers=") ||
+                line.starts_with("pso_priority=") ||
+                line.starts_with("pso_boost=") ||
+                line.starts_with("pso_lend=") ||
                 line.starts_with("pso_blobs=")) {
                 parse_pipeline_key(line);
                 continue;
@@ -447,6 +582,7 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                 line.starts_with("oom_reserve_mib=") ||
                 line.starts_with("spare_heaps=") ||
                 line.starts_with("jit_thunks=") ||
+                line.starts_with("jit_shared_cache=") ||
                 line.starts_with("gpu_unswizzle=") ||
                 line.starts_with("cached_staging=") ||
                 line.starts_with("cpu_texture_writes=") ||
@@ -504,15 +640,15 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
             } else if (line == "close_probe=1") {
                 config.close_probe = true;
                 WriteDiag("boot.cfg: every command also closed alone on a scratch list");
+            } else if (line == "jit_lock_code=0") {
+                config.jit_lock_code = false;
+                WriteDiag("boot.cfg: JIT code memory stays pageable");
             } else if (line == "jit_dual_map=0") {
                 config.jit_dual_map = false;
                 WriteDiag("boot.cfg: JIT code memory keeps paged W^X");
             } else if (line == "pso_eviction=0") {
                 config.pso_eviction = false;
                 WriteDiag("boot.cfg: idle pipelines keep their PSOs");
-            } else if (line == "xfb=storage") {
-                config.xfb_storage = true;
-                WriteDiag("boot.cfg: transform feedback through storage buffers");
             } else if (line == "indirect_macro_cpu=1") {
                 config.indirect_macro_cpu = true;
                 WriteDiag("boot.cfg: indirect draw macros read GPU-written arguments on the CPU");
@@ -885,8 +1021,11 @@ void ParseBootConfigFile(const std::string& install_path, BootConfig& config) {
                               : line == "astc=cpu"      ? Astc::Cpu
                                                        : Astc::Bc3;
                 WriteDiag("boot.cfg: ASTC " + line.substr(5));
-            } else if (line == "astc_arrays=bc3" || line == "astc_arrays=rgba") {
-                config.astc_arrays_rgba = line == "astc_arrays=rgba";
+            } else if (line == "astc_arrays=auto" || line == "astc_arrays=rgba" ||
+                       line == "astc_arrays=bc3") {
+                config.astc_arrays = line == "astc_arrays=rgba" ? 1
+                                     : line == "astc_arrays=bc3" ? 2
+                                                                 : 0;
                 WriteDiag("boot.cfg: ASTC arrays " + line.substr(12));
             } else if (line == "astc_opaque=bc1" || line == "astc_opaque=bc3") {
                 config.astc_opaque_bc3 = line == "astc_opaque=bc3";

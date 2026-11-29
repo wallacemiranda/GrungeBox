@@ -17,7 +17,7 @@
 
   <Identity Name="Jadyx"
             Publisher="CN=JadyxDev"
-            Version="0.3.12.3"
+            Version="0.4.4.3"
             ProcessorArchitecture="x64" />
 
   <Properties>
@@ -71,6 +71,8 @@
     <Capability Name="codeGeneration" />
     <!-- core/network_interface + the NS services touch sockets on startup. -->
     <Capability Name="internetClient" />
+    <!-- Hosted multiplayer rooms: receive players over the internet (a forwarded UDP port). -->
+    <Capability Name="internetClientServer" />
     <!-- User-started library portal: receive HTTP connections from the local network. -->
     <Capability Name="privateNetworkClientServer" />
     <!-- Native self-update of the installed Jadyx package in Xbox Developer Mode. -->

@@ -88,6 +88,44 @@ int main() {
     check(page.settings.ui_language.empty());
     page.selected = SystemPage::Region;
     check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed && page.settings.region);
+    // Clock: 12 hours by default, toggled to 24.
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
+          page.selected == SystemPage::ClockFormat && !page.settings.clock_24h);
+    check(SystemRowValue(page, SystemPage::ClockFormat) == L"12 horas");
+    check(FormatClock(0, 5, false) == L"12:05 a. m." && FormatClock(13, 7, false) == L"1:07 p. m." &&
+          FormatClock(12, 0, false) == L"12:00 p. m." && FormatClock(9, 3, true) == L"09:03");
+    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed && page.settings.clock_24h);
+    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed && !page.settings.clock_24h);
+    // Game date: the Xbox's until one is picked; a field change starts a custom date from today.
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
+          page.selected == SystemPage::GameDate && !page.settings.game_date);
+    check(SystemRowValue(page, SystemPage::GameDate).starts_with(L"Automático · "));
+    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed &&
+          page.settings.game_date == TodayLocal());
+    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed && !page.settings.game_date);
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None && page.selected == SystemPage::DateYear);
+    check(HandleSystemInput(page, SystemInput::Left) == SystemPageEffect::Changed &&
+          page.settings.game_date && page.settings.game_date->year == TodayLocal().year - 1);
+    page.settings.game_date = GameDate{2024, 3, 31};
+    check(SystemRowValue(page, SystemPage::GameDate) == L"Personalizada · 31/03/2024");
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None && page.selected == SystemPage::DateMonth);
+    check(HandleSystemInput(page, SystemInput::Left) == SystemPageEffect::Changed &&
+          (page.settings.game_date == GameDate{2024, 2, 29}));
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None && page.selected == SystemPage::DateDay);
+    check(HandleSystemInput(page, SystemInput::Right) == SystemPageEffect::Changed &&
+          (page.settings.game_date == GameDate{2024, 2, 1}));
+    check(StepGameDate({2099, 12, 31}, GameDateField::Year, false).year == 2000);
+    check(DaysFromCivil({2000, 1, 1}) == 10957 && DaysFromCivil({2024, 3, 1}) - DaysFromCivil({2024, 2, 28}) == 2);
+    check(GameDateOffsetSeconds({2026, 11, 13}, {2026, 11, 12}) == 86400);
+    check(GameDateOffsetSeconds({2025, 11, 12}, {2026, 11, 12}) == -365 * 86400);
+    page.settings.game_date.reset();
+    // Surround sound is on by default (5.1 only reaches games when the Xbox outputs surround).
+    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
+          page.selected == SystemPage::SurroundSound && page.settings.surround_sound);
+    check(SystemRowValue(page, SystemPage::SurroundSound) == L"Sí");
+    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed && !page.settings.surround_sound);
+    check(SystemRowValue(page, SystemPage::SurroundSound) == L"No");
+    check(HandleSystemInput(page, SystemInput::Left) == SystemPageEffect::Changed && page.settings.surround_sound);
     check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
           page.selected == SystemPage::AdultMods);
     check(SystemRowValue(page, SystemPage::AdultMods) == L"Ocultos");
@@ -95,6 +133,13 @@ int main() {
     check(SystemRowValue(page, SystemPage::AdultMods) == L"Se muestran");
     check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
           page.selected == SystemPage::PerformanceStats);
+    // Off it reads No; on, the profile's name.
+    check(SystemRowValue(page, SystemPage::PerformanceStats) == L"No");
+    page.settings.show_performance_stats = true;
+    page.settings.stats.profile = StatsProfile::Standard;
+    check(SystemRowValue(page, SystemPage::PerformanceStats) == L"Estándar");
+    page.settings.show_performance_stats = false;
+    page.settings.stats = {};
     // Pulse sessions are on unless the player turns them off.
     check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
           page.selected == SystemPage::PulseSessions && page.settings.pulse_sessions);
@@ -110,15 +155,6 @@ int main() {
           !page.settings.track_play_time && SystemRowValue(page, SystemPage::PlayTime) == L"No");
     check(HandleSystemInput(page, SystemInput::Right) == SystemPageEffect::Changed &&
           page.settings.track_play_time);
-    // Extra controllers play unless the player turns them off.
-    check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
-          page.selected == SystemPage::MultipleControllers && page.settings.multiple_controllers);
-    check(SystemRowValue(page, SystemPage::MultipleControllers) == L"Sí");
-    check(HandleSystemInput(page, SystemInput::Confirm) == SystemPageEffect::Changed &&
-          !page.settings.multiple_controllers &&
-          SystemRowValue(page, SystemPage::MultipleControllers) == L"No");
-    check(HandleSystemInput(page, SystemInput::Right) == SystemPageEffect::Changed &&
-          page.settings.multiple_controllers);
     // Games stay offline unless the player turns it off.
     check(HandleSystemInput(page, SystemInput::Down) == SystemPageEffect::None &&
           page.selected == SystemPage::OfflineMode && page.settings.offline_mode);

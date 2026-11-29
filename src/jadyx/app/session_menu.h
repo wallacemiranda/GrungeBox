@@ -24,6 +24,8 @@
 #include "jadyx/game/game_menu_surface.h"
 #include "jadyx/input/uwp_input.h"
 #include "jadyx/memory_edit/jme_screen.h"
+#include "jadyx/network/chat_page.h"
+#include "jadyx/network/online_chat.h"
 #include "jadyx/pulse/pulse_screen.h"
 #include "jadyx/pulse/pulse_sessions.h"
 #include "jadyx/ui/launch_splash.h"
@@ -63,9 +65,24 @@ public:
     /// One tick of the play loop: the game's keyboard, the menu's input and the cheats database.
     /// BackToLibrary: the player left (any session is already saved) and the game must end.
     Outcome Update();
+    /// A notice over the game in the chat's card, for `seconds`: a network's word as a game
+    /// starts. Opening the menu while it shows opens the menu, not the chat.
+    void ShowNotice(std::wstring_view title, std::wstring text, std::chrono::seconds seconds);
 
 private:
     void CaptureFrame();
+    /// Stops the guest for what needs it still (a capture, Memory Edit, a resize), when the menu
+    /// left it running. Resume undoes only a pause of this.
+    void PauseGuest();
+    void ResumeGuest();
+    /// Runs `work` with the guest stopped, and lets it run again after when the menu is live.
+    template <typename Work>
+    void WithGuestPaused(Work&& work) {
+        const bool was_paused = guest_paused;
+        PauseGuest();
+        work();
+        if (!was_paused) ResumeGuest();
+    }
     void DrawMenu();
     void SyncKeyboard();
     void KeyboardPress(std::optional<KeyboardReply> reply);
@@ -79,9 +96,24 @@ private:
     void SaveMenuScreenshot();
     void Close(GameMenuResult result);
     void ApplyChoice(GameMenuResult result);
+    /// The room chat: its page in the menu, the keyboard that writes to it and the notice over
+    /// the game when a message arrives with the menu closed.
+    void OpenChat();
+    void HandleChatAction(MenuAction action);
+    void ChatKeyboardPress(std::optional<KeyboardReply> reply);
+    void SendChat(const std::wstring& text);
+    void UpdateChat();
+    void ShowChatNotice(const Online::ChatSnapshot& chat);
+    void HideChatNotice();
 
     std::optional<GameMenu> menu;
+    /// The menu was opened in an online room: the game keeps running behind it (a pause would
+    /// freeze the player for the whole room and can drop the session), shown as it is.
+    bool live{};
+    bool guest_paused{};
     bool graphics_changed{}; ///< In the open menu: the output's size may have to follow.
+    /// The glitch hunt page's live renderer switches, kept across menu openings.
+    GlitchToggles glitch_toggles;
     std::optional<GameMenuSurface> menu_surface;
     // A keyboard the game opened (game_keyboard.h): drawn on the same surface as the menu, over
     // the running game. The menu opens on top of it and gives it back when it closes.
@@ -125,6 +157,26 @@ private:
     // The paused frame while the menu is open: behind it, and what a screenshot saves.
     D3D12::MenuImage game_frame;
     const Cheats::CheatGame cheat_game;
+
+    struct ChatScreen {
+        Online::ChatPage page;
+        std::wstring notice; ///< A message that could not go out.
+    };
+    std::optional<ChatScreen> chat_screen;
+    /// Writing a message: the keyboard takes the menu's place until it sends or cancels.
+    GameKeyboard chat_keyboard;
+    /// The same keyboard (its numeric pad) is up for a DSU server's address, not a chat message.
+    bool dsu_keyboard{};
+    /// The DSU client's state as last drawn (DsuClient::StatusVersion), to redraw when it changes.
+    std::uint32_t dsu_version{};
+    /// The chat as last seen: its version, and the newest line's id.
+    std::uint64_t chat_version{};
+    std::uint64_t chat_last_id{};
+    /// The notice over the game, with a surface of its own while it shows.
+    std::optional<GameMenuSurface> notice_surface;
+    std::chrono::steady_clock::time_point notice_until{};
+    bool notice_shown{};
+    bool notice_is_chat{}; ///< The notice shows chat messages (opening the menu then opens the chat).
 };
 
 } // namespace Jadyx

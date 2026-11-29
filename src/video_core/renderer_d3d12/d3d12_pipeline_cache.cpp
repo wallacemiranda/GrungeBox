@@ -95,6 +95,9 @@ std::atomic_bool pipeline_prewarm{true};
 // results (particles, physics, culling) or hangs, try boot.cfg "cs_split=1" first.
 std::atomic<u32> compute_workgroup_split{16};
 
+std::atomic_bool shuffle_wave_uniform{true};
+std::atomic_bool texture_remap{true};
+
 /// Launches with more groups than this fill the GPU without splitting them further.
 constexpr u64 MAX_SPLIT_GROUPS = 256;
 
@@ -114,7 +117,17 @@ u32 WorkgroupSplitFor(const Tegra::Engines::KeplerCompute& kepler_compute) {
     }
     return factor;
 }
-std::atomic_bool transform_feedback_storage{false};
+
+/// Transform feedback is written by the vertex shader to storage buffers, never through native
+/// stream output. Do not switch this back without testing on the console: the Xbox Series
+/// driver's stream output fails for a vertex-only capture (a skinning pass: point list, no pixel
+/// shader). Its filled-size counter advances by every vertex, yet the buffer contents never
+/// change, so the meshes drawn from it keep stale vertices and stretch into long triangles.
+/// It is the driver, not our bindings: counters were reset correctly, and capturing into a
+/// private scratch buffer copied to the guest's after the draw failed the same way. Emulated
+/// tessellation still captures through stream output (tessellation_emulation.h), which the
+/// driver does write.
+constexpr bool TRANSFORM_FEEDBACK_STORAGE = true;
 
 /// Writes a translated stage's IR and SPIR-V next to the log (SetDumpedShader).
 void DumpShader(u64 unique_hash, size_t stage, const Shader::IR::Program& program,
@@ -214,6 +227,7 @@ void ApplyVertexFetchFixups(Shader::IR::Program& program, const GraphicsPipeline
     using Shader::Optimization::VertexFetchFixup;
     std::array<VertexFetchFixup, 32> fixups{};
     bool any = false;
+    const VertexLayout vertex_layout = MaxwellToD3D12::BuildVertexLayout(key.state);
     for (size_t index = 0; index < key.state.attributes.size(); ++index) {
         const auto& attr = key.state.attributes[index];
         if (attr.enabled == 0) {
@@ -222,8 +236,9 @@ void ApplyVertexFetchFixups(Shader::IR::Program& program, const GraphicsPipeline
         VertexFetchFixup& fixup = fixups[index];
         fixup.swap_red_blue =
             attr.bgra != 0 &&
-            MaxwellToD3D12::FetchesBgraInShader(attr.Type(), attr.Size(), attr.offset,
-                                                key.state.vertex_strides[attr.buffer]);
+            MaxwellToD3D12::FetchesBgraInShader(attr.Type(), attr.Size(),
+                                                vertex_layout.HostOffset(static_cast<u32>(index)),
+                                                vertex_layout.HostStride(attr.buffer));
         const u32 components = MaxwellToD3D12::Vertex32BitComponents(attr.Size());
         if (components != 0 && attr.Type() == Maxwell::VertexAttribute::Type::UNorm) {
             fixup.normalize = VertexFetchFixup::Normalize::Unsigned;
@@ -565,7 +580,7 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     const bool gl_ndc{key.state.ndc_minus_one_to_one != 0};
     const float point_size{std::bit_cast<float>(key.state.point_size)};
     switch (stage) {
-    case Shader::Stage::VertexB:
+    case Shader::Stage::VertexB: {
         if (!has_geometry) {
             if (key.state.topology == Maxwell::PrimitiveTopology::Points) {
                 info.fixed_state_point_size = point_size;
@@ -574,11 +589,14 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
         }
         std::ranges::transform(key.state.attributes, info.generic_input_types.begin(),
                                &CastAttributeType);
+        // Fetched where the pipeline's input layout puts them (GraphicsPipeline::Describe).
+        const VertexLayout vertex_layout = MaxwellToD3D12::BuildVertexLayout(key.state);
         for (size_t index = 0; index < key.state.attributes.size(); ++index) {
             const auto& attr = key.state.attributes[index];
             if (attr.enabled != 0) {
                 const MaxwellToD3D12::AttributeFetch fetch = MaxwellToD3D12::SplitAttributeFetch(
-                    attr.Type(), attr.Size(), attr.offset, key.state.vertex_strides[attr.buffer]);
+                    attr.Type(), attr.Size(), vertex_layout.HostOffset(static_cast<u32>(index)),
+                    vertex_layout.HostStride(attr.buffer));
                 info.generic_input_parts[index] = static_cast<u8>(fetch.parts);
                 info.generic_input_part_components[index] =
                     static_cast<u8>(fetch.part_components);
@@ -587,6 +605,7 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
             }
         }
         break;
+    }
     case Shader::Stage::TessellationControl:
         info.patch_vertices = key.state.patch_control_points_minus_one + 1;
         break;
@@ -772,13 +791,8 @@ void SetPipelineEviction(bool enabled) {
     pipeline_eviction.store(enabled, std::memory_order_relaxed);
 }
 
-void SetTransformFeedbackStorage(bool enabled) {
-    transform_feedback_storage.store(enabled, std::memory_order_relaxed);
-}
-
 bool PipelineCache::NativeStreamOutput() const {
-    return compiler.SupportsStreamOutput() &&
-           !transform_feedback_storage.load(std::memory_order_relaxed);
+    return compiler.SupportsStreamOutput() && !TRANSFORM_FEEDBACK_STORAGE;
 }
 
 void SetPipelinePrewarm(bool enabled) {
@@ -787,6 +801,14 @@ void SetPipelinePrewarm(bool enabled) {
 
 void SetComputeWorkgroupSplit(u32 factor) {
     compute_workgroup_split.store(factor, std::memory_order_relaxed);
+}
+
+void SetShuffleWaveUniform(bool enabled) {
+    shuffle_wave_uniform.store(enabled, std::memory_order_relaxed);
+}
+
+void SetTextureRemap(bool enabled) {
+    texture_remap.store(enabled, std::memory_order_relaxed);
 }
 
 PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
@@ -866,6 +888,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         // SM 6.4 on the Series: quad ops in a shader without derivatives read helper lanes that
         // never ran, so a quad leader outside the triangle gives garbage along its edges.
         .has_helperless_quad_shuffles = true,
+        // Measured by the wave self-test on Series: a shuffle whose source differs between lanes
+        // reads the first lane's source on all of them.
+        .has_broken_divergent_shuffle_index = shuffle_wave_uniform.load(std::memory_order_relaxed),
         .has_broken_robust = false,
         // D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT: raw views start on 16 bytes.
         .min_ssbo_alignment = 16,
@@ -901,6 +926,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .support_viewport_index_layer = caps.vp_and_rt_index_from_any_stage,
         .support_geometry_shader_passthrough = false,
         .support_conditional_barrier = false,
+        .support_texture_remap = texture_remap.load(std::memory_order_relaxed),
     };
     host_info.ApplyDescriptorLimitPolicy();
     profile.sanitize_cube_directions = GetCubeDirectionSanitize();
@@ -908,9 +934,11 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
 
     LOG_INFO(Render,
              "D3D12: pipeline cache ready ({} workers, waves up to {} lanes, int64 {}, "
-             "VP/RT index outside GS {}, dependent draws preserved)",
+             "VP/RT index outside GS {}, wave-uniform shuffles {}, texture remap {}, dependent "
+             "draws preserved)",
              GetTotalPipelineWorkers(), caps.wave_lane_count_max, caps.int64,
-             caps.vp_and_rt_index_from_any_stage);
+             caps.vp_and_rt_index_from_any_stage, profile.has_broken_divergent_shuffle_index,
+             host_info.support_texture_remap);
 }
 
 PipelineCache::~PipelineCache() {
@@ -1082,7 +1110,7 @@ void PipelineCache::TickPrewarm(const CacheMemorySnapshot& snapshot) {
         // released while idle since is left to its next draw, unless a loading screen queued it
         // to be built again.
         const bool rebuild = prewarm_cursor > prewarm_rebuild_from;
-        if ((rebuild || !pipeline->WasEvicted()) && pipeline->Wake(prewarm_thread)) {
+        if ((rebuild || !pipeline->WasEvicted()) && pipeline->Wake(prewarm_thread, false)) {
             // Counted as used now, so eviction does not take it back before its first draw.
             pipeline->Touch(residency_frame);
             pipeline->MarkPrewarmed();
@@ -1175,11 +1203,14 @@ void PipelineCache::LogPipelineStats(std::string_view when) const {
                             name, summary.count, ms(summary.p50), ms(summary.p95),
                             ms(summary.p99), ms(summary.max), ms(summary.total));
     }
+    const auto help = GraphicsPipeline::GetBuilderHelpStats();
     LOG_INFO(Render,
-             "D3D12 pipeline stages ({}, ms): {} inline builds, {} prewarmed, {} of them drawn{}",
+             "D3D12 pipeline stages ({}, ms): {} inline builds, {} prewarmed, {} of them drawn; "
+             "waited builds raised {} (priority {}), given CPUs {}{}",
              when, stats.inline_builds.load(std::memory_order_relaxed),
              stats.prewarm_queued.load(std::memory_order_relaxed),
-             stats.prewarm_hits.load(std::memory_order_relaxed), line);
+             stats.prewarm_hits.load(std::memory_order_relaxed), help.boosts,
+             GetPipelineBuildBoost(), help.lends, line);
     if (PipelineKeyFold::GetMode() != PipelineKeyFold::Mode::Off) {
         LOG_INFO(Render,
                  "D3D12 pipeline key folding ({}): {} keys found a pipeline through it; checks: {} "
@@ -1856,10 +1887,10 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> spirv;
     boost::container::static_vector<size_t, Maxwell::MaxShaderStage> stage_indices;
 
-    // Transform feedback is captured where Maxwell captures it, after the last pre-rasterization
-    // stage: through stream output, in primitive order, with the counters carrying the buffer
-    // offsets across draws. Storage buffer writes from the vertex shader are the fallback, for an
-    // older spirv_to_dxil.dll or boot.cfg "xfb=storage"; they cover the vertex shader alone.
+    // Transform feedback goes to storage buffers written by the vertex shader
+    // (TRANSFORM_FEEDBACK_STORAGE), which cover the vertex shader alone. Stream output, which
+    // captures after the last pre-rasterization stage in primitive order, is kept for emulated
+    // tessellation and for hosts where it writes what it counts.
     const bool has_geometry_stage{(key.unique_hashes[4] != 0 || layer_source_program != nullptr) &&
                                   !drops_geometry};
     const size_t xfb_program = has_geometry_stage          ? 4
@@ -1873,7 +1904,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         throw std::runtime_error("emulated tessellation needs stream output");
     }
     const bool native_xfb{captures_xfb && !emulates_tess && compiler.SupportsStreamOutput() &&
-                          !transform_feedback_storage.load(std::memory_order_relaxed)};
+                          !TRANSFORM_FEEDBACK_STORAGE};
     VideoCommon::TransformFeedbackVaryings xfb_varyings;
     if (captures_xfb) {
         xfb_varyings = VideoCommon::MakeTransformFeedbackVaryings(key.state.xfb_state);

@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <atomic>
 #include <memory>
 #include "common/container/unordered_map.h"
@@ -17,6 +19,7 @@
 #include "core/arm/arm_interface.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "dynarmic/interface/A64/config.h"
+#include "dynarmic/interface/A64/shared_code_cache.h"
 
 namespace Core::Memory {
 class Memory;
@@ -53,6 +56,8 @@ public:
     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override;
     void LogNullJump();
+    void NoteWildAccess();
+    void LogRegisters(std::string_view what);
     void CallSVC(u32 svc) override;
     void AddTicks(u64 ticks) override;
     u64 GetTicksRemaining() override;
@@ -69,13 +74,18 @@ public:
     Kernel::KProcess* m_process{};
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
+    // The guest address of a wild access waiting for RunThread to report it, 0 when none.
+    u64 m_wild_access{};
     static constexpr u64 MinimumRunCycles = 10000U;
 };
 
 class ArmDynarmic64 final : public ArmInterface {
 public:
+    /// Cores given the same `shared_code_cache` share their compiled code (see
+    /// Dynarmic::A64::SharedCodeCache); null keeps a cache of the core's own.
     ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProcess* process,
-                  DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index);
+                  DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index,
+                  std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_code_cache = nullptr);
     ~ArmDynarmic64() override;
 
     JitPrewarm::Owner* LoadPrewarmProfile() override;
@@ -113,6 +123,7 @@ private:
     void MakeJit(Common::PageTable* page_table, std::size_t address_space_bits);
     std::optional<DynarmicCallbacks64> m_cb{};
     std::size_t m_core_index{};
+    std::shared_ptr<Dynarmic::A64::SharedCodeCache> m_shared_code_cache;
 
     std::optional<Dynarmic::A64::Jit> m_jit{};
     // After m_jit: destroyed first, while it can still detach its observer from the JIT.

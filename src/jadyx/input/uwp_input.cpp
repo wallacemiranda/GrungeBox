@@ -26,6 +26,7 @@
 #include "common/input.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "jadyx/input/uwp_input.h"
 #include "jadyx/i18n/localization.h"
 #include "jadyx/input/uwp_controllers.h"
@@ -33,6 +34,7 @@
 #include "jadyx/input/menu_input_capture.h"
 #include "jadyx/input/mouse_stick.h"
 #include "jadyx/input/player_slots.h"
+#include "jadyx/input/dsu_client.h"
 #include "jadyx/settings/uwp_system_settings.h"
 #include "jadyx/game/game_menu.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -217,15 +219,137 @@ void ApplyPadState(InputCommon::VirtualGamepad& gamepad, std::size_t port, const
     }
 }
 
+/// A DSU pad (dsu_client.h) as a Switch pad: its buttons already by position, the sticks with the
+/// player's deadzone.
+PadState PadStateFromDsu(const Dsu::PadInput& in, const ControllerOptions& options) {
+    PadState state{};
+    const auto set = [&](bool down, VirtualButton button) {
+        if (down) state.buttons |= Bit(button);
+    };
+    set(in.a, VirtualButton::ButtonA);
+    set(in.b, VirtualButton::ButtonB);
+    set(in.x, VirtualButton::ButtonX);
+    set(in.y, VirtualButton::ButtonY);
+    set(in.l, VirtualButton::TriggerL);
+    set(in.r, VirtualButton::TriggerR);
+    set(in.zl, VirtualButton::TriggerZL);
+    set(in.zr, VirtualButton::TriggerZR);
+    set(in.plus, VirtualButton::ButtonPlus);
+    set(in.minus, VirtualButton::ButtonMinus);
+    set(in.lstick, VirtualButton::StickL);
+    set(in.rstick, VirtualButton::StickR);
+    set(in.up, VirtualButton::ButtonUp);
+    set(in.down, VirtualButton::ButtonDown);
+    set(in.left, VirtualButton::ButtonLeft);
+    set(in.right, VirtualButton::ButtonRight);
+    set(in.home, VirtualButton::ButtonHome);
+    ApplyDeadzone(in.lx, in.ly, options.deadzone, state.left_x, state.left_y);
+    ApplyDeadzone(in.rx, in.ry, options.deadzone, state.right_x, state.right_y);
+    return state;
+}
+
+/// Adds a second pad playing the same player: buttons from either, each stick from the one
+/// pushed further.
+void MergePadState(PadState& into, const PadState& other) {
+    into.buttons |= other.buttons;
+    const auto further = [](float& x, float& y, float ox, float oy) {
+        if (ox * ox + oy * oy > x * x + y * y) {
+            x = ox;
+            y = oy;
+        }
+    };
+    further(into.left_x, into.left_y, other.left_x, other.left_y);
+    further(into.right_x, into.right_y, other.right_x, other.right_y);
+}
+
+/// The PlayerSlots id of a DSU pad.
+std::wstring DsuPlayerId(u64 key) {
+    wchar_t text[24]{};
+    std::swprintf(text, std::size(text), L"dsu:%llx", static_cast<unsigned long long>(key));
+    return text;
+}
+
 /// A pad playing one of players 2-8: it only reaches the game; the keyboard, the boot.cfg script
-/// and the in-game menu stay player 1's.
+/// and the in-game menu stay player 1's. A Windows pad, or a DSU pad (`dsu`, its key).
 struct ExtraPlayer {
     std::optional<ControllerDevice> pad;
+    u64 dsu{};
     ConsoleControllerStyle style{ConsoleControllerStyle::Pro}; // As last connected.
     PadState applied;
     u32 held{}; // Buttons down last poll, to reconnect on a press.
     MenuInputCapture capture;
 };
+
+/// The VirtualButton bit the emulated gyro's shake button takes from the game.
+u32 ShakeButtonBit(MotionShakeButton button, MotionSource source) {
+    switch (button) {
+    case MotionShakeButton::LB: return Bit(VirtualButton::TriggerL);
+    case MotionShakeButton::RB: return Bit(VirtualButton::TriggerR);
+    case MotionShakeButton::LT: return Bit(VirtualButton::TriggerZL);
+    case MotionShakeButton::RT: return Bit(VirtualButton::TriggerZR);
+    case MotionShakeButton::StickClick: break;
+    }
+    return Bit(source == MotionSource::LeftStick ? VirtualButton::StickL : VirtualButton::StickR);
+}
+
+/// The game's rumble on one Windows gamepad, written only when it changes.
+struct RumbleOutput {
+    winrt::Windows::Gaming::Input::Gamepad pad{nullptr};
+    float low{}, high{};
+
+    void Send(const std::optional<ControllerDevice>& device, float next_low, float next_high) {
+        const auto next = device ? device->pad : winrt::Windows::Gaming::Input::Gamepad{nullptr};
+        if (next != pad) {
+            Stop(); // A pad that stopped playing this player must not keep shaking.
+            pad = next;
+        }
+        const auto unchanged = [](float previous, float requested) {
+            return previous == requested || (requested != 0.0f && std::abs(requested - previous) < 0.01f);
+        };
+        if (!pad || (unchanged(low, next_low) && unchanged(high, next_high))) return;
+        Write(next_low, next_high);
+    }
+    void Stop() {
+        if (pad && (low != 0.0f || high != 0.0f)) Write(0.0f, 0.0f);
+        pad = nullptr;
+        low = high = 0.0f;
+    }
+
+private:
+    void Write(float next_low, float next_high) {
+        // The first writes and then one in 200, to see the rumble reach the pad.
+        static std::atomic<u32> writes{0};
+        const u32 write = writes.fetch_add(1, std::memory_order_relaxed);
+        const bool log_write = write < 40 || write % 200 == 0;
+        try {
+            winrt::Windows::Gaming::Input::GamepadVibration vibration{};
+            vibration.LeftMotor = next_low;   // The heavy motor: the Switch's low band.
+            vibration.RightMotor = next_high; // The light one: its high band.
+            pad.Vibration(vibration);
+            low = next_low;
+            high = next_high;
+            if (log_write) LOG_INFO(Input, "rumble pad #{}: low={:.2f} high={:.2f}", write, next_low, next_high);
+        } catch (const winrt::hresult_error& e) {
+            // Keep the last successful state so the next poll can retry.
+            if (log_write) LOG_WARNING(Input, "rumble pad #{}: failed {:08x}", write, static_cast<u32>(e.code()));
+        } catch (...) {}
+    }
+};
+
+/// The game's rumble for `port`, strongest of each band over both of its motors.
+std::pair<float, float> GameRumbleOf(Core::HID::HIDCore& hid, std::size_t port) {
+    // WinRT sets persistent motor levels. Match SDL's maximum duration for an unrenewed request.
+    constexpr auto rumble_timeout = std::chrono::seconds(2);
+    const auto* controller = hid.GetEmulatedControllerByIndex(port);
+    if (!controller || !controller->IsConnected()) return {};
+    float low = 0.0f, high = 0.0f;
+    for (const auto device : {Core::HID::DeviceIndex::Left, Core::HID::DeviceIndex::Right}) {
+        const auto value = controller->GetRecentVibrationValue(device, rumble_timeout);
+        low = std::max(low, value.low_amplitude);
+        high = std::max(high, value.high_amplitude);
+    }
+    return {low, high};
+}
 
 bool IsConsole() {
     static const bool console = [] {
@@ -277,6 +401,21 @@ ControllerOptions LoadControllerOptions() {
             if (std::isfinite(zone) && zone >= 0.01f && zone <= 0.5f) options.deadzone = zone;
         }
         options.right_stick = LoadRightStick(values, L"controller_rstick_");
+        if (values.HasKey(L"controller_motion_stick")) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(L"controller_motion_stick"));
+            if (value >= 0 && value < MotionSourceCount) options.motion_source = static_cast<MotionSource>(value);
+        }
+        if (values.HasKey(L"controller_motion_shake")) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(L"controller_motion_shake"));
+            if (value >= 0 && value < MotionShakeButtonCount)
+                options.motion_shake = static_cast<MotionShakeButton>(value);
+        }
+        if (values.HasKey(L"controller_rumble"))
+            options.rumble.on = winrt::unbox_value<bool>(values.Lookup(L"controller_rumble"));
+        if (values.HasKey(L"controller_rumble_strength")) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(L"controller_rumble_strength"));
+            if (IsSensitivityStep(RumbleStrengthSteps, value)) options.rumble.strength = static_cast<u8>(value);
+        }
     } catch (...) { /* Missing or invalid settings retain safe defaults. */ }
     // "Keyboard only" with no keyboard left the console unplayable: back to automatic.
     try {
@@ -300,6 +439,11 @@ bool SaveControllerOptions(const ControllerOptions& options) {
         values.Insert(L"controller_rstick_sensitivity", winrt::box_value(static_cast<int32_t>(stick.stick_sensitivity)));
         values.Insert(L"controller_rstick_mouse", winrt::box_value(stick.mouse));
         values.Insert(L"controller_rstick_mouse_sensitivity", winrt::box_value(static_cast<int32_t>(stick.mouse_sensitivity)));
+        // The key predates the mouse: 0 and 1 are the right and left sticks, as they were.
+        values.Insert(L"controller_motion_stick", winrt::box_value(static_cast<int32_t>(options.motion_source)));
+        values.Insert(L"controller_motion_shake", winrt::box_value(static_cast<int32_t>(options.motion_shake)));
+        values.Insert(L"controller_rumble", winrt::box_value(options.rumble.on));
+        values.Insert(L"controller_rumble_strength", winrt::box_value(static_cast<int32_t>(options.rumble.strength)));
         return true;
     } catch (...) { return false; }
 }
@@ -311,6 +455,56 @@ std::wstring GameRightStickKey(std::wstring_view field, u64 program_id) {
     return L"game_rstick_" + std::wstring{field} + L"_" + id;
 }
 } // namespace
+
+namespace {
+std::wstring GameControllerKey(std::wstring_view field, u64 program_id) {
+    wchar_t id[17];
+    swprintf(id, std::size(id), L"%016llx", static_cast<unsigned long long>(program_id));
+    return L"game_controller_" + std::wstring{field} + L"_" + id;
+}
+} // namespace
+
+GameControllerBasics LoadGameControllerBasics(u64 program_id) {
+    GameControllerBasics game;
+    if (program_id == 0) return game;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const winrt::hstring style_key{GameControllerKey(L"style", program_id)};
+        if (values.HasKey(style_key)) {
+            const auto style = winrt::unbox_value<int32_t>(values.Lookup(style_key));
+            if (style >= 0 && style < static_cast<int32_t>(ConsoleControllerStyleCount))
+                game.style = static_cast<ConsoleControllerStyle>(style);
+        }
+        const winrt::hstring swap_key{GameControllerKey(L"swap_face", program_id)};
+        if (values.HasKey(swap_key)) game.swap_face_buttons = winrt::unbox_value<bool>(values.Lookup(swap_key));
+        const winrt::hstring zone_key{GameControllerKey(L"deadzone", program_id)};
+        if (values.HasKey(zone_key)) {
+            const auto zone = static_cast<float>(winrt::unbox_value<double>(values.Lookup(zone_key)));
+            if (std::isfinite(zone) && zone >= 0.01f && zone <= 0.5f) game.deadzone = zone;
+        }
+    } catch (...) { /* A missing or invalid value follows Settings > Controller. */ }
+    return game;
+}
+
+bool SaveGameControllerBasics(u64 program_id, const GameControllerBasics& game) {
+    if (program_id == 0) return false;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const auto save = [&](std::wstring_view field, const std::optional<winrt::Windows::Foundation::IInspectable>& value) {
+            const winrt::hstring key{GameControllerKey(field, program_id)};
+            if (value) values.Insert(key, *value);
+            else if (values.HasKey(key)) values.Remove(key);
+        };
+        using winrt::Windows::Foundation::IInspectable;
+        save(L"style", game.style ? std::optional<IInspectable>{winrt::box_value(static_cast<int32_t>(*game.style))}
+                                  : std::nullopt);
+        save(L"swap_face", game.swap_face_buttons ? std::optional<IInspectable>{winrt::box_value(*game.swap_face_buttons)}
+                                                  : std::nullopt);
+        save(L"deadzone", game.deadzone ? std::optional<IInspectable>{winrt::box_value(static_cast<double>(*game.deadzone))}
+                                        : std::nullopt);
+        return true;
+    } catch (...) { return false; }
+}
 
 GameRightStick LoadGameRightStick(u64 program_id) {
     GameRightStick game;
@@ -355,6 +549,44 @@ bool SaveGameRightStick(u64 program_id, const GameRightStick& game) {
         save(L"sensitivity", game.stick_sensitivity);
         save(L"mouse", game.mouse);
         save(L"mouse_sensitivity", game.mouse_sensitivity);
+        return true;
+    } catch (...) { return false; }
+}
+
+namespace {
+std::wstring GameRumbleKey(std::wstring_view field, u64 program_id) {
+    wchar_t id[17];
+    swprintf(id, std::size(id), L"%016llx", static_cast<unsigned long long>(program_id));
+    return L"game_rumble_" + std::wstring{field} + L"_" + id;
+}
+} // namespace
+
+GameRumble LoadGameRumble(u64 program_id) {
+    GameRumble game;
+    if (program_id == 0) return game;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const winrt::hstring on_key{GameRumbleKey(L"on", program_id)};
+        if (values.HasKey(on_key)) game.on = winrt::unbox_value<bool>(values.Lookup(on_key));
+        const winrt::hstring strength_key{GameRumbleKey(L"strength", program_id)};
+        if (values.HasKey(strength_key)) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(strength_key));
+            if (IsSensitivityStep(RumbleStrengthSteps, value)) game.strength = static_cast<u8>(value);
+        }
+    } catch (...) { /* A missing or invalid value follows Settings > Controller. */ }
+    return game;
+}
+
+bool SaveGameRumble(u64 program_id, const GameRumble& game) {
+    if (program_id == 0) return false;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const winrt::hstring on_key{GameRumbleKey(L"on", program_id)};
+        if (game.on) values.Insert(on_key, winrt::box_value(*game.on));
+        else if (values.HasKey(on_key)) values.Remove(on_key);
+        const winrt::hstring strength_key{GameRumbleKey(L"strength", program_id)};
+        if (game.strength) values.Insert(strength_key, winrt::box_value(static_cast<int32_t>(*game.strength)));
+        else if (values.HasKey(strength_key)) values.Remove(strength_key);
         return true;
     } catch (...) { return false; }
 }
@@ -509,6 +741,22 @@ std::vector<TextEntryKey> TakeTextEntryKeys() {
     return std::exchange(text_entry_keys, {});
 }
 
+bool MousePresent() {
+    // Asked at most once a second: the menus draw it every frame.
+    static std::mutex mutex;
+    static std::chrono::steady_clock::time_point checked{};
+    static bool present{};
+    std::scoped_lock lock{mutex};
+    const auto now = std::chrono::steady_clock::now();
+    if (checked == std::chrono::steady_clock::time_point{} || now - checked >= std::chrono::seconds{1}) {
+        checked = now;
+        try {
+            present = winrt::Windows::Devices::Input::MouseCapabilities{}.MousePresent() != 0;
+        } catch (...) { present = false; }
+    }
+    return present;
+}
+
 void AddMouseMotion(int dx, int dy) {
     mouse_dx.fetch_add(dx, std::memory_order_relaxed);
     mouse_dy.fetch_add(dy, std::memory_order_relaxed);
@@ -655,7 +903,7 @@ ConsoleControllerStyle GamepadInput::SyncControllerStyle() {
         return FromNpadStyle(player->GetNpadStyleIndex());
     };
     const auto current = seen();
-    const auto chosen = Options().style;
+    const auto chosen = PlayedOptions().style;
     // A style picked in the in-game menu applies at once; otherwise an explicit one is left to
     // Eden, which already reconnects it as it did at boot.
     const bool forced = style_changed.exchange(false);
@@ -698,16 +946,65 @@ void GamepadInput::SetMenuOpen(bool open) {
     menu_open.store(open, std::memory_order_relaxed);
 }
 
+namespace {
+std::wstring GameMotionKey(std::wstring_view field, u64 program_id) {
+    wchar_t id[17];
+    swprintf(id, std::size(id), L"%016llx", static_cast<unsigned long long>(program_id));
+    return L"game_motion_" + std::wstring{field} + L"_" + id;
+}
+} // namespace
+
+GameMotion LoadGameMotion(u64 program_id) {
+    GameMotion motion;
+    if (program_id == 0) return motion;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const winrt::hstring mode_key{GameMotionKey(L"mode", program_id)};
+        if (values.HasKey(mode_key)) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(mode_key));
+            motion.mode = MotionModeFromStored(value);
+        }
+        const winrt::hstring view_key{GameMotionKey(L"view", program_id)};
+        if (values.HasKey(view_key)) {
+            const auto value = winrt::unbox_value<int32_t>(values.Lookup(view_key));
+            if (value >= 0 && value < MotionViewModeCount) motion.view = static_cast<MotionViewMode>(value);
+        }
+    } catch (...) { /* A missing or invalid value is off. */ }
+    return motion;
+}
+
+bool SaveGameMotion(u64 program_id, const GameMotion& motion) {
+    if (program_id == 0) return false;
+    try {
+        const auto values = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        values.Insert(winrt::hstring{GameMotionKey(L"mode", program_id)},
+                      winrt::box_value(static_cast<int32_t>(motion.mode)));
+        values.Insert(winrt::hstring{GameMotionKey(L"view", program_id)},
+                      winrt::box_value(static_cast<int32_t>(motion.view)));
+        return true;
+    } catch (...) { return false; }
+}
+
 ControllerOptions GamepadInput::Options() {
     std::scoped_lock lock{options_mutex};
     return options;
+}
+
+ControllerOptions GamepadInput::PlayedOptions() {
+    std::scoped_lock lock{options_mutex};
+    ControllerOptions played = options;
+    const ControllerBasics basics = ResolveControllerBasics(ControllerBasicsOf(options), game_basics);
+    played.style = basics.style;
+    played.swap_face_buttons = basics.swap_face_buttons;
+    played.deadzone = basics.deadzone;
+    return played;
 }
 
 void GamepadInput::SetOptions(const ControllerOptions& next) {
     bool new_style;
     {
         std::scoped_lock lock{options_mutex};
-        new_style = options.style != next.style;
+        new_style = game_basics.style.value_or(options.style) != game_basics.style.value_or(next.style);
         options = next;
     }
     if (!SaveControllerOptions(next)) {
@@ -716,6 +1013,23 @@ void GamepadInput::SetOptions(const ControllerOptions& next) {
     if (new_style) {
         style_changed.store(true);
     }
+}
+
+void GamepadInput::SetGameControllerBasics(const GameControllerBasics& game, bool reconnect) {
+    bool new_style;
+    {
+        std::scoped_lock lock{options_mutex};
+        new_style = game_basics.style.value_or(options.style) != game.style.value_or(options.style);
+        game_basics = game;
+    }
+    if (new_style && reconnect) {
+        style_changed.store(true);
+    }
+}
+
+GameControllerBasics GamepadInput::GameControllerBasicsSettings() {
+    std::scoped_lock lock{options_mutex};
+    return game_basics;
 }
 
 void GamepadInput::SetGameRightStick(const GameRightStick& game) {
@@ -728,13 +1042,36 @@ GameRightStick GamepadInput::GameRightStickSettings() {
     return game_right_stick;
 }
 
+void GamepadInput::SetGameRumble(const GameRumble& game) {
+    std::scoped_lock lock{options_mutex};
+    game_rumble = game;
+}
+
+GameRumble GamepadInput::GameRumbleSettings() {
+    std::scoped_lock lock{options_mutex};
+    return game_rumble;
+}
+
+void GamepadInput::SetMotion(const GameMotion& motion) {
+    std::scoped_lock lock{options_mutex};
+    game_motion = motion;
+}
+
+GameMotion GamepadInput::Motion() {
+    std::scoped_lock lock{options_mutex};
+    return game_motion;
+}
+
+MotionViewState GamepadInput::MotionView() {
+    std::scoped_lock lock{motion_mutex};
+    return motion_view;
+}
+
 void GamepadInput::Start(Core::HID::HIDCore& hid_) {
     hid = &hid_;
     // A focus lost while the game was still loading does not pause it once it starts.
     game_menu_open_requested.store(false, std::memory_order_relaxed);
     if (!thread.joinable()) {
-        extra_players = LoadSystemSettings().multiple_controllers;
-        LOG_INFO(Input, "UWP input: multiple controllers {}", extra_players ? "on" : "off");
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
 }
@@ -749,6 +1086,11 @@ void GamepadInput::Stop() {
 }
 
 void GamepadInput::Run(std::stop_token stop) {
+    // Each poll is a few microseconds, but a late one is felt as input lag: at a lower priority
+    // the guest cores and the GPU thread (time critical, floating on any core when no map pins
+    // them) can keep it waiting for tens of milliseconds.
+    Common::SetCurrentThreadName("PadInput");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     struct Apartment {
         Apartment() { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
         ~Apartment() { winrt::uninit_apartment(); }
@@ -770,6 +1112,12 @@ void GamepadInput::Run(std::stop_token stop) {
     u32 menu_held = 0; // Navigation bits held last poll, for press edges.
     MenuInputCapture menu_capture;
     MouseStick mouse;
+    MotionEmu motion;
+    RumbleOutput player1_rumble;
+    std::array<RumbleOutput, MaxPlayers> extra_rumble; // Index 0 unused, as `extras`.
+    // Since the emulated controller last moved, and since its last resting sample.
+    float motion_still_ms = 1e6f;
+    float motion_rest_ms = 0.0f;
     auto last_poll = std::chrono::steady_clock::now();
     ControllerCatalog<ControllerDevice> controllers;
     std::vector<bool> announced(script.size());
@@ -778,6 +1126,13 @@ void GamepadInput::Run(std::stop_token stop) {
     // Player 1's pad, kept while a read fails so it is not handed to another player meanwhile.
     std::wstring player1_id;
     SupportedControllerStyles supported{};
+    // DSU pads (dsu_client.h): the automatic ones that pressed a button and play, the one playing
+    // player 1 while no Windows pad does, and what the slots last saw of them.
+    std::vector<DsuClient::PadFrame> dsu_pads;
+    std::vector<u64> dsu_joined;
+    u64 dsu_player1{};
+    std::wstring dsu_signature;
+    const auto playing = [&](std::size_t player) { return extras[player].pad || extras[player].dsu != 0; };
     // Eden binds player N to virtual_gamepad port N; connecting it is all the game needs to see
     // a new controller, as when a pad is paired on a Switch.
     const auto connect_extra = [&](std::size_t player) {
@@ -795,7 +1150,8 @@ void GamepadInput::Run(std::stop_token stop) {
         controller->Connect();
         extra.style = wanted;
         LOG_INFO(Input, "UWP input: player {} is {} as {}", player + 1,
-                 winrt::to_string(extra.pad->name), ConsoleControllerStyleLogName(wanted));
+                 extra.pad ? winrt::to_string(extra.pad->name) : winrt::to_string(DsuPlayerId(extra.dsu)),
+                 ConsoleControllerStyleLogName(wanted));
     };
     const auto release_extra = [&](std::size_t player) {
         auto& extra = extras[player];
@@ -815,15 +1171,35 @@ void GamepadInput::Run(std::stop_token stop) {
             // the game accepts it; one the game dropped stays out until its pad presses a button.
             for (std::size_t player = 1; player < MaxPlayers; ++player) {
                 auto* controller = hid->GetEmulatedControllerByIndex(player);
-                if (!extras[player].pad || !controller->IsConnected()) continue;
+                if (!playing(player) || !controller->IsConnected()) continue;
                 const auto current = FromNpadStyle(controller->GetNpadStyleIndex());
                 if (IsStyleSupported(current, supported)) extras[player].style = current;
                 else connect_extra(player);
             }
         }
         // The gamepad list is cheap to query but changes rarely: look again twice a second.
-        const ControllerOptions current_options = Options();
+        const ControllerOptions current_options = PlayedOptions();
         const RightStickSettings right_stick = ResolveRightStick(current_options.right_stick, GameRightStickSettings());
+        const RumbleSettings rumble_settings = ResolveRumble(current_options.rumble, GameRumbleSettings());
+        // DSU pads: the client runs while it has servers or moves the gyro. An automatic pad
+        // plays once it presses a button, and stops when it goes away.
+        {
+            const bool want_dsu = current_options.motion_source == MotionSource::Phone || DsuClient::HasServers();
+            DsuClient::SetWanted(DsuClient::Wanter::Input, want_dsu);
+            dsu_pads = want_dsu ? DsuClient::Pads(std::chrono::milliseconds{500}) : std::vector<DsuClient::PadFrame>{};
+            std::erase_if(dsu_joined, [&](u64 key) {
+                return std::ranges::none_of(dsu_pads, [&](const auto& frame) {
+                    return frame.key == key && frame.assign == DsuAssign::Auto;
+                });
+            });
+            for (const auto& frame : dsu_pads) {
+                if (frame.assign == DsuAssign::Auto && frame.input.AnyButton() &&
+                    std::ranges::find(dsu_joined, frame.key) == dsu_joined.end()) {
+                    dsu_joined.push_back(frame.key);
+                    LOG_INFO(Input, "UWP input: DSU pad {} joined", winrt::to_string(DsuPlayerId(frame.key)));
+                }
+            }
+        }
         if (controller_api_ready) {
             try {
                 const bool catalog_changed = controllers.Update(std::chrono::steady_clock::now(),
@@ -855,20 +1231,51 @@ void GamepadInput::Run(std::stop_token stop) {
                                  devices.size());
                     }
                 }
-                if (catalog_changed || selection_changed) {
+                // A joined automatic DSU pad plays player 1 while no Windows pad does; the first
+                // one keeps it.
+                const auto auto_joined = [&](u64 key) {
+                    return std::ranges::find(dsu_joined, key) != dsu_joined.end();
+                };
+                if (pad || !auto_joined(dsu_player1)) dsu_player1 = 0;
+                if (!pad && dsu_player1 == 0 && !dsu_joined.empty()) dsu_player1 = dsu_joined.front();
+                // DSU pads for players 2-8: the joined automatic ones, and those set to a player.
+                std::vector<std::wstring> dsu_ids;
+                std::array<std::wstring, MaxPlayers> pinned{};
+                for (const auto& frame : dsu_pads) {
+                    const u8 chosen = DsuPinnedPlayer(frame.assign);
+                    if (chosen >= 2) {
+                        if (pinned[chosen - 1].empty()) pinned[chosen - 1] = DsuPlayerId(frame.key);
+                        dsu_ids.push_back(DsuPlayerId(frame.key));
+                    } else if (frame.assign == DsuAssign::Auto && auto_joined(frame.key) && frame.key != dsu_player1) {
+                        dsu_ids.push_back(DsuPlayerId(frame.key));
+                    }
+                }
+                std::wstring signature;
+                for (std::size_t player = 1; player < MaxPlayers; ++player) signature += pinned[player] + L"|";
+                for (const auto& id : dsu_ids) signature += id + L";";
+                const bool dsu_changed = signature != dsu_signature;
+                dsu_signature = std::move(signature);
+                if (catalog_changed || selection_changed || dsu_changed) {
                     // Every other pad plays players 2-8, unless Settings > System turned them off.
                     std::vector<std::wstring> ids;
                     for (const auto& device : devices) {
-                        if (extra_players && device && device.id != player1_id) ids.push_back(device.id);
+                        if (device && device.id != player1_id) ids.push_back(device.id);
                     }
-                    const auto changed = slots.Assign(ids);
+                    ids.insert(ids.end(), dsu_ids.begin(), dsu_ids.end());
+                    const auto changed = slots.Assign(ids, pinned);
                     for (std::size_t player = 1; player < MaxPlayers; ++player) {
                         const auto& id = slots.Id(player);
                         const bool moved = std::ranges::find(changed, player) != changed.end();
-                        if (moved && extras[player].pad) release_extra(player);
+                        if (moved && playing(player)) release_extra(player);
                         if (id.empty()) continue;
-                        // Refresh the device too: a catalog change can bring a new WinRT object.
-                        extras[player].pad = *std::ranges::find(devices, id, &ControllerDevice::id);
+                        if (id.starts_with(L"dsu:")) {
+                            extras[player].pad.reset();
+                            extras[player].dsu = std::wcstoull(id.c_str() + 4, nullptr, 16);
+                        } else {
+                            // Refresh the device too: a catalog change can bring a new WinRT object.
+                            extras[player].pad = *std::ranges::find(devices, id, &ControllerDevice::id);
+                            extras[player].dsu = 0;
+                        }
                         if (moved) connect_extra(player);
                     }
                 }
@@ -901,15 +1308,29 @@ void GamepadInput::Run(std::stop_token stop) {
             static_cast<u8>((SwapControllerFaceButtons(*pad, current_options.swap_face_buttons) ? 1 : 0) |
                            (pad->pro ? 2 : 0)) : 0);
         ApplyKeyboard(state);
+        // DSU pads playing player 1 add to it like a second pad in the same hands; each pad says
+        // whom it plays, for the menus.
+        for (const auto& frame : dsu_pads) {
+            const bool player1 = frame.assign == DsuAssign::Player1 || (frame.key == dsu_player1 && dsu_player1 != 0);
+            if (player1) MergePadState(state, PadStateFromDsu(frame.input, current_options));
+            u8 player = player1 ? 1 : 0;
+            for (std::size_t p = 1; p < MaxPlayers && player == 0; ++p)
+                if (extras[p].dsu == frame.key) player = static_cast<u8>(p + 1);
+            DsuClient::SetResolved(frame.key, player);
+        }
         // The right stick: sensitivity on the pad's or the keyboard's, the mouse over both while
-        // it moves, then the inversion over whichever it was.
+        // it moves, then the inversion over whichever it was. While the mouse moves the gyro it
+        // never reaches the stick.
         const auto now = std::chrono::steady_clock::now();
         const float poll_ms = std::chrono::duration<float, std::milli>(now - last_poll).count();
         last_poll = now;
+        const GameMotion game_motion_now = Motion();
+        const bool mouse_gyro =
+            game_motion_now.mode != MotionMode::Off && current_options.motion_source == MotionSource::Mouse;
         ScaleStick(state.right_x, state.right_y, right_stick.stick_sensitivity);
         const int dx = mouse_dx.exchange(0, std::memory_order_relaxed);
         const int dy = mouse_dy.exchange(0, std::memory_order_relaxed);
-        if (right_stick.mouse && !menu_open.load(std::memory_order_relaxed) && !TextEntryActive()) {
+        if (right_stick.mouse && !mouse_gyro && !menu_open.load(std::memory_order_relaxed) && !TextEntryActive()) {
             if (dx != 0 || dy != 0)
                 mouse.Move(static_cast<float>(dx), static_cast<float>(dy), right_stick.mouse_sensitivity);
             if (!mouse.Idle()) {
@@ -986,6 +1407,106 @@ void GamepadInput::Run(std::stop_token stop) {
                     if (pressed & (1U << i)) menu_actions.push_back(NAV[i]);
             }
         }
+        // The emulated gyro: the chosen stick tilts the virtual controller (or the mouse turns
+        // it) and the chosen button shakes it, instead of reaching the game, which reads its IMU.
+        // Frozen while the menu pauses the game.
+        {
+            const MotionSource source = current_options.motion_source;
+            // A DSU pad sends its own motion: the client runs while it is the source (above), even
+            // with the gyro off, so it is ready when the player turns it on.
+            const bool phone_gyro = source == MotionSource::Phone;
+            const bool stick_gyro = !mouse_gyro && !phone_gyro;
+            const bool left_gyro = source == MotionSource::LeftStick;
+            const float raw_left_x = state.left_x, raw_left_y = state.left_y;
+            const float raw_right_x = state.right_x, raw_right_y = state.right_y;
+            const float gyro_x = !stick_gyro ? 0.0f : left_gyro ? raw_left_x : raw_right_x;
+            const float gyro_y = !stick_gyro ? 0.0f : left_gyro ? raw_left_y : raw_right_y;
+            const u32 raw_buttons = state.buttons;
+            motion.SetMode(game_motion_now.mode);
+            const bool motion_on = game_motion_now.mode != MotionMode::Off;
+            const u32 shake_bit = phone_gyro ? 0 : ShakeButtonBit(current_options.motion_shake, source);
+            const bool shaking = motion_on && (state.buttons & shake_bit) != 0;
+            if (motion_on) {
+                if (stick_gyro) {
+                    if (left_gyro) state.left_x = state.left_y = 0.0f;
+                    else state.right_x = state.right_y = 0.0f;
+                }
+                state.buttons &= ~shake_bit;
+            }
+            // The mouse turns it only while a game plays: not while the game's keyboard is up.
+            const bool mouse_turns = mouse_gyro && !TextEntryActive();
+            std::optional<MotionSample> sample;
+            if (motion_on && !in_menu && phone_gyro) {
+                // The chosen DSU pad's latest sample; while none arrives the pad lies still, flat.
+                sample = DsuClient::GyroSample(std::chrono::milliseconds{300});
+                if (!sample) sample = MotionSample{{}, {0.0f, 0.0f, -1.0f}, {}, {}};
+            } else if (motion_on && !in_menu) {
+                sample = mouse_gyro ? motion.StepMouse(poll_ms / 1000.0f, mouse_turns ? static_cast<float>(dx) : 0.0f,
+                                                       mouse_turns ? static_cast<float>(dy) : 0.0f,
+                                                       right_stick.mouse_sensitivity, shaking)
+                                    : motion.Step(poll_ms / 1000.0f, gyro_x, gyro_y, shaking);
+            } else if (!motion_on) {
+                motion_rest_ms += poll_ms;
+                // A pad lying still on a table, now and then, so a game that reads it sees one.
+                if (motion_rest_ms >= 500.0f) sample = MotionSample{{}, {0.0f, 0.0f, -1.0f}, {}, {}};
+            }
+            if (sample) {
+                const float sample_ms = motion_on ? poll_ms : motion_rest_ms;
+                const auto delta_us = static_cast<u64>(std::max(sample_ms, 1.0f) * 1000.0f);
+                motion_rest_ms = 0.0f;
+                for (const std::size_t port : {PLAYER, HANDHELD_PORT}) {
+                    gamepad->SetMotionState(port, delta_us, sample->gyro.x, sample->gyro.y, sample->gyro.z,
+                                            sample->accel.x, sample->accel.y, sample->accel.z);
+                }
+                const float turn = std::abs(sample->gyro.x) + std::abs(sample->gyro.y) + std::abs(sample->gyro.z);
+                const bool moving = turn > 0.02f || sample->shake.x != 0.0f || sample->shake.z != 0.0f ||
+                                    (motion_on && (std::abs(gyro_x) > 0.05f || std::abs(gyro_y) > 0.05f)) ||
+                                    (mouse_turns && (dx != 0 || dy != 0));
+                motion_still_ms = moving ? 0.0f : std::min(motion_still_ms + poll_ms, 1e6f);
+            }
+            // The game's rumble, player 1 or the handheld controller (only one is connected): on
+            // the real pad, and the strongest band for the picture.
+            const auto [player_low, player_high] = GameRumbleOf(*hid, PLAYER);
+            const auto [handheld_low, handheld_high] = GameRumbleOf(*hid, HANDHELD_PORT);
+            const float rumble_low = in_menu ? 0.0f : std::max(player_low, handheld_low);
+            const float rumble_high = in_menu ? 0.0f : std::max(player_high, handheld_high);
+            {
+                // Each start of the game's rumble, the first ones: what the pump saw and did with it.
+                static bool was_rumbling = false;
+                static u32 starts = 0;
+                const bool rumbling = rumble_low > 0.0f || rumble_high > 0.0f;
+                if (rumbling && !was_rumbling && starts++ < 40) {
+                    LOG_INFO(Input, "rumble pump #{}: player={:.2f}/{:.2f} handheld={:.2f}/{:.2f} pad={} on={} strength={}",
+                             starts, player_low, player_high, handheld_low, handheld_high,
+                             pad && pad->pad ? "gamepad" : (pad ? "hid" : "none"), rumble_settings.on,
+                             rumble_settings.strength);
+                }
+                was_rumbling = rumbling;
+            }
+            player1_rumble.Send(pad, RumbleMotor(rumble_settings, rumble_low),
+                                RumbleMotor(rumble_settings, rumble_high));
+            const float rumble = std::max(rumble_low, rumble_high);
+            const bool by_position = pad && SwapControllerFaceButtons(*pad, current_options.swap_face_buttons);
+            std::scoped_lock lock{motion_mutex};
+            motion_view.mode = game_motion_now.mode;
+            motion_view.view = game_motion_now.view;
+            if (sample && motion_on) {
+                motion_view.orientation = sample->orientation;
+                motion_view.shake = sample->shake;
+            } else if (!motion_on) {
+                motion_view.orientation = {};
+                motion_view.shake = {};
+            }
+            motion_view.left_x = raw_left_x;
+            motion_view.left_y = raw_left_y;
+            motion_view.right_x = raw_right_x;
+            motion_view.right_y = raw_right_y;
+            motion_view.buttons = raw_buttons;
+            motion_view.by_position = by_position;
+            motion_view.rumble = std::clamp(rumble, 0.0f, 1.0f);
+            motion_view.still_ms = static_cast<u32>(motion_still_ms);
+            motion_view.in_menu = in_menu;
+        }
         menu_capture.Filter(state, in_menu);
         const StylePad styled = MapPadToStyle(
             {state.buttons, state.left_x, state.left_y, state.right_x, state.right_y}, style);
@@ -999,11 +1520,25 @@ void GamepadInput::Run(std::stop_token stop) {
         }
         for (std::size_t player = 1; player < MaxPlayers; ++player) {
             auto& extra = extras[player];
-            if (!extra.pad) continue;
+            if (!playing(player)) continue;
             PadState extra_state{};
-            try {
-                extra_state = ReadGamepad(*extra.pad, current_options);
-            } catch (...) {} // Gone: the next catalog check frees the player.
+            if (extra.dsu != 0) {
+                // Gone: the next slot check frees the player.
+                const auto frame = std::ranges::find(dsu_pads, extra.dsu, &DsuClient::PadFrame::key);
+                if (frame != dsu_pads.end()) {
+                    extra_state = PadStateFromDsu(frame->input, current_options);
+                    // Its own gyro moves its own controller, while the game's gyro is on.
+                    if (frame->motion && game_motion_now.mode != MotionMode::Off && !in_menu) {
+                        const auto& m = *frame->motion;
+                        gamepad->SetMotionState(player, static_cast<u64>(std::max(poll_ms, 1.0f) * 1000.0f), m.gyro.x,
+                                                m.gyro.y, m.gyro.z, m.accel.x, m.accel.y, m.accel.z);
+                    }
+                }
+            } else {
+                try {
+                    extra_state = ReadGamepad(*extra.pad, current_options);
+                } catch (...) {} // Gone: the next catalog check frees the player.
+            }
             // The same right stick settings as player 1, like the deadzone (the mouse is player 1's).
             ScaleStick(extra_state.right_x, extra_state.right_y, right_stick.stick_sensitivity);
             InvertStick(extra_state.right_x, extra_state.right_y, right_stick.invert_x, right_stick.invert_y);
@@ -1022,9 +1557,22 @@ void GamepadInput::Run(std::stop_token stop) {
                 ApplyPadState(*gamepad, player, extra_state, extra.applied);
                 extra.applied = extra_state;
             }
+            const auto [extra_low, extra_high] = in_menu ? std::pair{0.0f, 0.0f} : GameRumbleOf(*hid, player);
+            extra_rumble[player].Send(extra.pad, RumbleMotor(rumble_settings, extra_low),
+                                      RumbleMotor(rumble_settings, extra_high));
+        }
+        for (std::size_t player = 1; player < MaxPlayers; ++player) {
+            if (!extras[player].pad) extra_rumble[player].Stop(); // DSU pads have no motors here.
         }
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
+    // No pad keeps shaking once the game is gone.
+    player1_rumble.Stop();
+    for (auto& output : extra_rumble) output.Stop();
+    // Nor are DSU servers asked for their pads (the library asks again on its pages), which play
+    // nobody now.
+    for (const auto& frame : dsu_pads) DsuClient::SetResolved(frame.key, 0);
+    DsuClient::SetWanted(DsuClient::Wanter::Input, false);
 }
 
 } // namespace Jadyx

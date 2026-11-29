@@ -16,6 +16,7 @@
 #include "common/alignment.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
+#include "video_core/geometry_hunt.h"
 #include "video_core/gpu_written_pages.h"
 #include <fmt/format.h>
 #include "video_core/control/channel_state.h"
@@ -30,6 +31,7 @@
 #include "video_core/texture_cache/blit_coverage.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/gc_policy.h"
+#include "video_core/texture_cache/image_limits.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -239,6 +241,7 @@ void TextureCache<P>::RunGarbageCollector() {
                 {
                     const VideoCore::FrameTrace::ScopedSpan trace_swizzle{
                         VideoCore::FrameTrace::Event::TextureGcSwizzle, image.gpu_addr};
+                    const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
                     SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span,
                                  swizzle_data_buffer);
                 }
@@ -247,6 +250,7 @@ void TextureCache<P>::RunGarbageCollector() {
                 auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
                 image.DownloadMemory(map, copies);
                 runtime.Finish();
+                const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
                 SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span,
                              swizzle_data_buffer);
             }
@@ -330,6 +334,67 @@ void TextureCache<P>::TickFrame() {
     }
     if (total_used_memory > minimum_memory) {
         RunGarbageCollector();
+    }
+    if constexpr (requires { runtime.PollAstcArrayProbes(); }) {
+        runtime.PollAstcArrayProbes();
+    }
+    // The ASTC array format is read per upload, so it only changes here, under the cache lock,
+    // together with dropping the arrays made with the old one. Waits while any of them decodes.
+    const auto drop_astc_arrays = [&](auto&& matches, auto&& commit) {
+        std::vector<ImageId> arrays;
+        bool decoding = false;
+        lru_cache.ForEachItemBelow(frame_tick + 1, [&](ImageId image_id) {
+            Image& image = slot_images[image_id];
+            if (!IsPixelFormatASTC(image.info.format) ||
+                (image.info.resources.layers <= 1 && image.info.size.depth <= 1) ||
+                !matches(image.info)) {
+                return false;
+            }
+            if (True(image.flags & ImageFlagBits::IsDecoding)) {
+                decoding = true;
+                return true;
+            }
+            arrays.push_back(image_id);
+            return false;
+        });
+        if (decoding || !commit()) {
+            return std::optional<size_t>{};
+        }
+        for (const ImageId image_id : arrays) {
+            Image& image = slot_images[image_id];
+            if (True(image.flags & ImageFlagBits::Tracked)) {
+                UntrackImage(image, image_id);
+            }
+            NoteImageDeleted(image, ImageDeleteReason::Evicted);
+            UnregisterImage(image_id);
+            DeleteImage(image_id);
+        }
+        return std::optional<size_t>{arrays.size()};
+    };
+    if (HasPendingAstcArrayChange()) {
+        const u64 cap = PendingAstcArrayRgbaCap();
+        size_t rgba_shapes = 0;
+        const auto dropped = drop_astc_arrays(
+            [cap](const ImageInfo& info) { return AstcArrayChangesWith(info, cap); }, [&] {
+                rgba_shapes = CommitAstcArrayChange(cap);
+                return true;
+            });
+        if (dropped) {
+            LOG_INFO(HW_GPU, "ASTC arrays: RGBA8 cap {} MiB, {} misread shapes as RGBA8, {} arrays "
+                     "dropped to reload", cap >> 20, rgba_shapes, *dropped);
+        }
+    }
+    if constexpr (requires(Image& image) { runtime.ArrayExperiment(image); }) {
+        if (runtime.ArrayExperimentsOn()) {
+            lru_cache.ForEachItemBelow(frame_tick + 1, [&](ImageId image_id) {
+                Image& image = slot_images[image_id];
+                if (True(image.flags & (ImageFlagBits::IsDecoding | ImageFlagBits::Rescaled))) {
+                    return false;
+                }
+                if (runtime.ArrayExperiment(image)) ReleaseImageViews(image);
+                return false;
+            });
+        }
     }
     sentenced_images.Tick();
     sentenced_framebuffers.Tick();
@@ -809,9 +874,14 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
 
 template <class P>
 void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
-    ForEachImageInRegion(cpu_addr, size, [this](ImageId image_id, Image& image) {
+    ForEachImageInRegion(cpu_addr, size, [this, cpu_addr, size](ImageId image_id, Image& image) {
         if (True(image.flags & ImageFlagBits::CpuModified)) {
             return;
+        }
+        if (FullCapture::Active()) {
+            FullCapture::Event("tc_cpu_write", fmt::format(
+                "{{\"gpu\":{},\"image_cpu\":{},\"write_cpu\":{},\"size\":{},\"flags\":{}}}",
+                image.gpu_addr, image.cpu_addr, cpu_addr, size, static_cast<u32>(image.flags)));
         }
         image.flags |= ImageFlagBits::CpuModified;
         ++binding_epoch;
@@ -880,6 +950,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size, bool modified_
                 const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
                 image.DownloadMemory(map, copies);
                 runtime.Finish();
+                const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
                 SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies,
                              map.mapped_span.first(image.unswizzled_size_bytes), swizzle_data_buffer);
                 checkpoint_downloads.pooled =
@@ -896,6 +967,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size, bool modified_
         const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
         image.DownloadMemory(map, copies);
         runtime.Finish();
+        const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
         SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span,
                      swizzle_data_buffer);
         ReadbackTrace::Log("image sync", image.cpu_addr, image.unswizzled_size_bytes,
@@ -964,6 +1036,7 @@ void TextureCache<P>::DownloadCheckpointMemory() requires HAS_CHECKPOINT_READBAC
         auto& image = slot_images[id];
         const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
         const auto bytes = runtime.ReadCheckpointImage(image, copies);
+        const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureCheckpoint};
         SwizzleImage(CheckpointMemoryForImage(image), image.gpu_addr, image.info, copies, bytes,
                      scratch);
         // Mark clean only after both the fence and the guest write succeeded. A failed operation
@@ -1022,6 +1095,11 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
                             [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
+        if (FullCapture::Active()) {
+            FullCapture::Event("tc_gpu_unmap", fmt::format(
+                "{{\"gpu\":{},\"unmap_gpu\":{},\"size\":{},\"flags\":{}}}", image.gpu_addr,
+                gpu_addr, size, static_cast<u32>(image.flags)));
+        }
         if (False(image.flags & ImageFlagBits::CpuModified)) {
             image.flags |= ImageFlagBits::CpuModified;
             ++binding_epoch;
@@ -1293,6 +1371,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
+                const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
                 SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span, swizzle_data_buffer);
                 ReadbackTrace::Log("image async", image.cpu_addr, image.unswizzled_size_bytes,
                                    download_span.first((std::min<size_t>)(
@@ -1303,6 +1382,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
+                const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
                 gpu_memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
                                              buffer_info.size);
                 ReadbackTrace::Log("image->buffer async", buffer_info.address, buffer_info.size,
@@ -1349,6 +1429,7 @@ void TextureCache<P>::PopAsyncFlushes() {
             }
             const ImageBase& image = slot_images[download_info.object_id];
             const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
+            const VideoCommon::GeoHunt::WriterScope geo_writer{VideoCommon::GeoHunt::Writer::TextureDownload};
             SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span, swizzle_data_buffer);
             download_map.offset += image.unswizzled_size_bytes;
             download_span = download_span.subspan(image.unswizzled_size_bytes);
@@ -1496,12 +1577,25 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                                 image.guest_size_bytes, image.gpu_addr);
     VideoCore::FrameTrace::Mark(VideoCore::FrameTrace::Event::TextureUploadFormat,
                                 static_cast<u64>(image.info.format), image.gpu_addr);
+    if (FullCapture::Active()) {
+        // A refresh replaces the whole image with guest memory, GPU-written texels included.
+        FullCapture::Event("tc_refresh", fmt::format(
+            "{{\"gpu\":{},\"cpu\":{},\"size\":{},\"layers\":{},\"levels\":{},\"format\":{},"
+            "\"flags\":{}}}",
+            image.gpu_addr, image.cpu_addr, image.guest_size_bytes, image.info.resources.layers,
+            image.info.resources.levels, static_cast<u32>(image.info.format),
+            static_cast<u32>(image.flags)));
+    }
     image.flags &= ~ImageFlagBits::CpuModified;
 
     TrackImage(image, image_id);
 
     if (image.info.num_samples > 1 && !runtime.CanUploadMSAA()) {
-        LOG_WARNING(HW_GPU, "MSAA image uploads are not implemented");
+        // Logged once: it repeats for every upload of every MSAA image.
+        static std::atomic<bool> logged{};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_WARNING(HW_GPU, "MSAA image uploads are not implemented");
+        }
         runtime.TransitionImageLayout(image);
         return;
     }
@@ -1959,6 +2053,9 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                      RelaxedOptions options) {
     VideoCore::Perf::ScopedNsTimer timer{VideoCore::Perf::Counter::TextureCacheInsertNs};
     VideoCore::Perf::AddDetailed(VideoCore::Perf::Counter::TextureCacheInserts, 1);
+    if (!IsCreatableImage(info, gpu_addr)) {
+        return ImageId{};
+    }
     std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
     if (!cpu_addr) {
         const auto size = CalculateGuestSizeInBytes(info);
@@ -1979,6 +2076,37 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
     }
     slot_image_allocs[it->second].images.push_back(image_id);
     return image_id;
+}
+
+template <class P>
+bool TextureCache<P>::IsCreatableImage(const ImageInfo& info, GPUVAddr gpu_addr) {
+    const auto [samples_x, samples_y] = SamplesLog2(static_cast<int>(info.num_samples));
+    const ImageExtentRequest request{
+        .is_3d = info.type == ImageType::e3D,
+        .width = info.size.width >> samples_x,
+        .height = info.size.height >> samples_y,
+        .depth = info.size.depth,
+        .layers = static_cast<u32>(info.resources.layers),
+        .levels = static_cast<u32>(info.resources.levels),
+    };
+    if (FitsImageLimits(request)) {
+        return true;
+    }
+    // Checked before anything sizes the image: garbage dimensions overflow the guest size math.
+    // A texture header or render target read from garbage. Creating it could only fail in the
+    // host allocator, which stops the GPU; without an image the draw samples the null texture
+    // or skips the target, like a header the guest never wrote.
+    static std::atomic<u32> rejected{};
+    const u32 count = rejected.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 8 || count % 1024 == 0) {
+        LOG_WARNING(HW_GPU,
+                    "Skipping impossible image #{} at {:#x}: {} type {} {}x{}x{} layers {} "
+                    "levels {} samples {}",
+                    count, gpu_addr, info.format, static_cast<u32>(info.type), info.size.width,
+                    info.size.height, info.size.depth, info.resources.layers,
+                    info.resources.levels, info.num_samples);
+    }
+    return false;
 }
 
 template <class P>
@@ -2142,8 +2270,13 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
 
     for (const ImageId overlap_id : join_ignore_textures) {
         Image& overlap = slot_images[overlap_id];
-        if (True(overlap.flags & ImageFlagBits::GpuModified)) {
-            UNIMPLEMENTED();
+        if (True(overlap.flags & ImageFlagBits::GpuModified)) [[unlikely]] {
+            // The GPU-written contents of an ignored overlap are lost; note it, keep running.
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(HW_GPU, "Texture cache: dropped a GPU-written image of type {} on join",
+                            static_cast<int>(overlap.info.type));
+            }
         }
         if (True(overlap.flags & ImageFlagBits::Tracked)) {
             UntrackImage(overlap, overlap_id);
@@ -2299,7 +2432,22 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             }
             continue;
         }
-        if (True(overlap.flags & ImageFlagBits::GpuModified)) {
+        // A 3D image can only take its slices from a single-level 3D image. Anything else gives
+        // copy regions outside the destination, and the Series GPU hangs on them
+        // (DXGI_ERROR_DEVICE_HUNG a few seconds later). Losing those contents is the lesser harm.
+        const bool copyable_into_3d =
+            new_info.type != ImageType::e3D ||
+            (overlap.info.type == ImageType::e3D && overlap.info.resources.levels == 1);
+        if (!copyable_into_3d && True(overlap.flags & ImageFlagBits::GpuModified)) [[unlikely]] {
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(HW_GPU,
+                            "Texture cache: dropped a join copy into a 3D image from type {} with "
+                            "{} levels",
+                            static_cast<int>(overlap.info.type), overlap.info.resources.levels);
+            }
+        }
+        if (copyable_into_3d && True(overlap.flags & ImageFlagBits::GpuModified)) {
             new_image.flags |= ImageFlagBits::GpuModified;
             VideoCommon::GpuWrittenPages::Mark(new_image.cpu_addr, new_image.cpu_addr_end - new_image.cpu_addr);
             const auto& resolution = Settings::values.resolution_info;
@@ -2579,6 +2727,10 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
             dst_id = InsertImage(dst_info, dst_addr, RelaxedOptions{});
         }
     } while (has_deleted_images);
+    if (!src_id || !dst_id) {
+        // One side is an impossible image (IsCreatableImage); there is nothing to blit.
+        return std::nullopt;
+    }
     const ImageBase& src_image = slot_images[src_id];
     const ImageBase& dst_image = slot_images[dst_id];
     const bool native_bgr = runtime.HasNativeBgr();
@@ -2594,6 +2746,9 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
             src_id = FindOrInsertImage(src_info, src_addr, RelaxedOptions{});
             dst_id = FindOrInsertImage(dst_info, dst_addr, RelaxedOptions{});
         } while (has_deleted_images);
+        if (!src_id || !dst_id) {
+            return std::nullopt;
+        }
     }
     return {BlitImages{
         .dst_id = dst_id,

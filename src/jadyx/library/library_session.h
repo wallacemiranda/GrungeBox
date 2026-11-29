@@ -5,6 +5,7 @@
 // The library screen while it is up: its state and one method per screen. ShowGameLibrary
 // (uwp_library.cpp) builds one and runs it. Private to the library_session*.cpp files.
 
+#include "jadyx/input/dsu_status.h"
 #include "jadyx/input/stick_navigation.h"
 #include "jadyx/input/controller_catalog.h"
 #include "jadyx/ui/text_entry_input.h"
@@ -53,6 +54,7 @@
 #include "jadyx/library/library_cache.h"
 #include "jadyx/i18n/localization.h"
 #include "jadyx/settings/graphics_page.h"
+#include "jadyx/settings/online_page.h"
 #include "jadyx/settings/system_page.h"
 #include "jadyx/updates/update_ui.h"
 #include "jadyx/input/uwp_input.h"
@@ -144,6 +146,7 @@ private:
     bool PressGameOptions(float x, float y);
     bool PressUpdatePage(float x, float y);
     bool PressHeader(float x, float y);
+    bool PressOnline(float x, float y);
     bool PressConfiguration(float x, float y);
     bool PressKeyboardEditor(float x, float y);
     bool PressPadPicker(float x, float y);
@@ -182,6 +185,27 @@ private:
     void HandleTabBumpers(bool top_level);
     bool HandleSystemPage(TimePoint now);
     void HandleGraphicsPage(TimePoint now);
+    void HandleOnlinePage(TimePoint now);
+    void OpenOnlineEditor(EditorPurpose purpose);
+    void FinishOnlineEditor(bool accept, TimePoint now);
+    void JoinOnline(const std::string& address, std::uint16_t port, const std::string& password, TimePoint now);
+    void HandleOnlineHost(TimePoint now);
+    void HostOnline(TimePoint now);
+    void PollOnline();
+    void PollOnlineChat();
+    /// The Online tab's Nextendo view: copies the service's state while the tab shows, tells the
+    /// service when the view shows, and crosses the catalog with this library.
+    void PollNextendo();
+    void HandleNextendoPage(TimePoint now);
+    /// Shows Eden rooms (false) or Nextendo (true) on the Online tab; play's network stays as chosen.
+    void ShowOnlineNetwork(bool nextendo);
+    /// Eden rooms may not be joined or hosted while Nextendo is chosen: says so and refuses.
+    bool RoomsRefused(TimePoint now);
+    /// Settings > Controller's DSU pages: keeps the client running while they show and copies
+    /// its state for the rows.
+    void PollDsu();
+    void HandleOnlineChat();
+    void SendOnlineChat(std::wstring_view text);
     bool HandleQuit();
     void HandlePageShortcuts();
     void HandleConfigurationPage();
@@ -262,9 +286,15 @@ private:
     Mods::ModsPage mods_page;
     std::wstring options_notice;
     GraphicsPage graphics_page;
+    OnlinePage online_page;
+    bool nextendo_shown{}; ///< Last told to the Nextendo service (ShowingNextendo).
+    bool nextendo_launch{}; ///< A on an installed game of the Nextendo list: it starts this frame.
+    /// The portal was started for a Nextendo sign-in; it closes a little after the sign-in ends.
+    bool nextendo_portal{};
+    std::chrono::steady_clock::time_point nextendo_portal_close{};
     // The selected game's own graphics, for its Graphics pane; loaded for `game_graphics_id`.
     GameGraphics game_graphics;
-    std::size_t game_graphics_row{};
+    GraphicsCursor game_graphics_cursor; ///< Where its Graphics pane's cursor is.
     std::uint64_t game_graphics_id{};
     // Titles are read in the game language, so the library shows what the games will.
     Settings::Language title_language{};
@@ -285,6 +315,11 @@ private:
     std::optional<std::uint64_t> keep_titles;
     std::chrono::steady_clock::time_point auto_pick_at{};
     unsigned setting_row = 0;
+    /// Settings > Controller's page: 0 the main one, else ControllerSection's.
+    unsigned controller_section = 0;
+    /// The DSU client's state as the rows show it, and its version (~0: never read).
+    DsuStatus dsu_status;
+    std::uint32_t dsu_version = ~0U;
     ControllerPanel panel;
     ControllerOptions options = LoadControllerOptions();
     TimePoint capture_until{};
@@ -292,6 +327,7 @@ private:
     TimePoint keyboard_notice_until{};
     TimePoint controller_notice_until{};
     TimePoint system_notice_until{};
+    TimePoint chat_toast_until{};
     TimePoint options_notice_until{};
     // Set by input handlers when the name editor closes: true keeps the name, false discards it.
     std::optional<bool> finish_name_editor;
